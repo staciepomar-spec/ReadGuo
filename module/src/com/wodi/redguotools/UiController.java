@@ -70,8 +70,69 @@ public final class UiController {
     private static final WeakHashMap<Activity, Tap> TAPS = new WeakHashMap<>();
     /** 全局重应用循环只跑一份，且只作用于前台 Activity（见 startReapplyLoop）。 */
     private static volatile boolean sLoopStarted;
+
+    /*
+     * 受管视图缓存 + 工作量计数。
+     *
+     * 周期性重应用不再每轮全树匹配：没有新视图挂载、配置没变时，只对上次命中的
+     * 那批视图重写状态（O(K)），全树匹配只在挂载/配置变化/安全兜底时做。
+     * 这样「看视频不动」这种最主要的场景从 O(树) × 14 次/1.2s 降到 O(K)。
+     */
+    private static final WeakHashMap<View, int[]> MANAGED = new WeakHashMap<>();
+    private static WeakReference<Activity> sManagedAct;
+    private static float sManagedFactor = 1f;
+    private static volatile long sAttachSeq;
+    private static long sManagedSeq = -1;
+    private static long sLastFullAt;
+    /** 全树安全兜底间隔：即使没有挂载事件，也定期重新匹配一次，防止宿主原地改文案。 */
+    private static final long FULL_SAFETY_MS = 30000L;
+    private static int sPerfFull;
+    private static int sPerfCached;
+    private static int sPerfTraversals;
+    private static int sPerfNodes;
+    private static long sPerfSince;
+
+    /** 工作量计数：一次递归遍历 / 一个被访问的节点（验收 100x 的度量口径）。 */
+    static void perfTraversal() {
+        sPerfTraversals++;
+    }
+
+    static void perfNode() {
+        sPerfNodes++;
+    }
+
     private static final WeakHashMap<Activity, Long> LAST_TOUCH = new WeakHashMap<>();
     private static final WeakHashMap<Activity, List<View>> IDLE_HIDDEN = new WeakHashMap<>();
+    /** 双指缩放状态：播放页放大=清屏，缩小=恢复。 */
+    private static final WeakHashMap<Activity, Pinch> PINCHES = new WeakHashMap<>();
+    /** 双指触发的清屏态；触摸/缩小恢复时清除。 */
+    private static final WeakHashMap<Activity, Boolean> FORCED_CS = new WeakHashMap<>();
+    /** 双指清屏最后一次重新收起的挂载序号：切集有新视图挂载时才重扫，稳态不重复遍历。 */
+    private static final WeakHashMap<Activity, Long> FORCED_HIDE_SEQ = new WeakHashMap<>();
+    /**
+     * 双指清屏最近一次重藏时间。
+     *
+     * <p>只靠挂载序号不够：竖屏切集时宿主常**复用同一批浮层实例**，
+     * 新一集上来时没有任何新 View 挂载，序号不变 → 再也不重藏，
+     * 用户看到的就是「跳到下一集清屏丢了」。这里按时间兜底（见
+     * {@link #FORCED_REHIDE_MS}），不依赖挂载事件。
+     */
+    private static final WeakHashMap<Activity, Long> FORCED_HIDE_AT = new WeakHashMap<>();
+    /**
+     * 强制清屏态下重藏的最小间隔。
+     *
+     * <p>v3.62 起这个值不再是主要触发手段：切集时宿主把新一批控件置为 VISIBLE 会被
+     * {@link #onViewVisibilityChanged} 捕获，序号一变就立刻重藏（零延迟）。
+     * 这里只是一个**兜底**（万一宿主改可见性走了别的路径），所以从 700ms 放宽到 5s ——
+     * 700ms 意味着清屏态下每分钟还要多跑 85 次全树匹配，比不启用事件时更费。
+     */
+    private static final long FORCED_REHIDE_MS = 5000L;
+    /** 正在向宿主补发合成 ACTION_CANCEL；这期间 dispatchTouchEvent 不能再进模块手势。 */
+    private static volatile boolean sSynthCancel;
+
+    static boolean isSynthCancel() {
+        return sSynthCancel;
+    }
     /** 记忆「用户开着清屏」：cs 瞬时为 false（切集重建中）不该当成用户关掉了。 */
     private static final WeakHashMap<Activity, Boolean> IDLE_CS_LOCK = new WeakHashMap<>();
     private static long LAST_IDLE_DBG;
@@ -140,6 +201,13 @@ public final class UiController {
         float downX;
         float downY;
         boolean swallow;
+    }
+
+    /** 双指缩放：记录起始两指距离，一次手势只触发一次清屏/恢复。 */
+    private static final class Pinch {
+        float startDist;
+        boolean triggered;
+        boolean ended;
     }
 
     private static final Handler UI = new Handler(Looper.getMainLooper());
@@ -221,25 +289,118 @@ public final class UiController {
 
     private static final Object LOG_LOCK = new Object();
 
+    /**
+     * 日志写盘队列。
+     *
+     * <p><b>为什么必须异步</b>：旧实现每写一行就 {@code new FileOutputStream} + close，
+     * 实测同一次页面切换里**峰值 64 行/秒**（日志时间戳按秒聚合），全部发生在主线程 ——
+     * 相当于在主线程上做了 64 次 open/write/close，切页时的掉帧有它一份。
+     *
+     * <p>现在主线程只做一次入队（O(1)、无锁竞争、绝不阻塞），由单条守护线程
+     * 批量合并后一次写盘。顺序保持（FIFO），丢日志只可能发生在队列打满时 ——
+     * 那说明调用方已经在刷屏，宁可丢也不能拖慢主线程。
+     */
+    private static final java.util.concurrent.LinkedBlockingQueue<String> LOG_QUEUE =
+            new java.util.concurrent.LinkedBlockingQueue<>(4096);
+    private static volatile Thread sLogThread;
+    private static volatile int sLogDropped;
+
     public static void logFile(String msg) {
+        if (msg == null) {
+            return;
+        }
+        // 时间戳在入队时取，保证顺序与真实发生时刻一致（写盘时刻是批量 flush 的）
+        if (!LOG_QUEUE.offer(System.currentTimeMillis() + " " + msg)) {
+            sLogDropped++;
+            return;
+        }
+        if (sLogThread == null) {
+            startLogThread();
+        }
+    }
+
+    private static void startLogThread() {
         synchronized (LOG_LOCK) {
+            if (sLogThread != null) {
+                return;
+            }
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    logLoop();
+                }
+            }, "rgtools-log");
+            t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY);
+            sLogThread = t;
+            t.start();
+        }
+    }
+
+    private static void logLoop() {
+        StringBuilder pending = new StringBuilder(8192);
+        while (true) {
             try {
-                // 启动早期（SplashActivity.onCreate 里）还没有栈顶 Activity，
-                // 但 Application 已经拿到 —— 用它兜底，否则开屏广告这类
-                // 「最早发生的事件」会一条日志都留不下。
-                Context c = sTop != null ? sTop : sAppCtx;
-                if (c == null) {
-                    return;
+                String first = LOG_QUEUE.poll(1, java.util.concurrent.TimeUnit.SECONDS);
+                if (first != null) {
+                    pending.append(first).append('\n');
+                    // 把同一批一起写出：一次 open/close 覆盖尽量多行
+                    while (pending.length() < 64 * 1024) {
+                        String more = LOG_QUEUE.poll();
+                        if (more == null) {
+                            break;
+                        }
+                        pending.append(more).append('\n');
+                    }
                 }
-                File dir = c.getExternalFilesDir(null);
-                if (dir == null) {
-                    return;
+                if (pending.length() == 0) {
+                    continue;
                 }
-                File f = new File(dir, "rgtools_log.txt");
-                FileOutputStream fos = new FileOutputStream(f, true);
-                fos.write((System.currentTimeMillis() + " " + msg + "\n").getBytes("UTF-8"));
-                fos.close();
+                if (writeLogBatch(pending.toString())) {
+                    pending.setLength(0);
+                } else {
+                    // 启动极早期可能还没有 Context/外部目录：保留内容，稍后重试
+                    if (pending.length() > 256 * 1024) {
+                        pending.setLength(0);
+                    }
+                    Thread.sleep(300L);
+                }
+            } catch (InterruptedException e) {
+                return;
             } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean writeLogBatch(String text) {
+        Context c = sTop != null ? sTop : sAppCtx;
+        if (c == null) {
+            return false;
+        }
+        File dir;
+        try {
+            dir = c.getExternalFilesDir(null);
+        } catch (Throwable t) {
+            return false;
+        }
+        if (dir == null) {
+            return false;
+        }
+        synchronized (LOG_LOCK) {
+            FileOutputStream fos = null;
+            try {
+                fos = new FileOutputStream(new File(dir, "rgtools_log.txt"), true);
+                fos.write(text.getBytes("UTF-8"));
+                return true;
+            } catch (Throwable t) {
+                return false;
+            } finally {
+                if (fos != null) {
+                    try {
+                        fos.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
         }
     }
@@ -275,6 +436,10 @@ public final class UiController {
     public static void onActivityCreated(final Activity a) {
         if (!isHost(a)) {
             return;
+        }
+        try {
+            LandingTab.maybeApply(a);
+        } catch (Throwable ignored) {
         }
         sTop = a;
         if (sAppCtx == null) {
@@ -342,6 +507,7 @@ public final class UiController {
             return;
         }
         sTop = a;
+        PINCHES.remove(a);   // 页面切换时清掉可能残留的双指状态
         logFile("activity resumed: " + a.getClass().getName());
         // 暗色模式：宿主可能按「跟随系统」把皮肤改回浅色，这里做运行时纠正
         // （状态一致时内部直接返回，无反射调用开销）
@@ -365,20 +531,8 @@ public final class UiController {
             Log.e(TAG, "onActivityResumed failed", t);
         }
         startReapplyLoop();
-        // 浮层往往比 Activity 晚一步 inflate，等一会儿再落一份视图树便于排查
-        final WeakReference<Activity> wrTree = new WeakReference<>(a);
-        UI.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                Activity act = wrTree.get();
-                if (act != null) {
-                    try {
-                        logTree(act);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        }, 1800L);
+        // 视图树落盘只在面板「输出日志」时做：自动 dump 每次 resume 都会全树遍历 +
+        // 逐行 Log.i + 写文件，且实测拿到的常是启动首屏（太浅），对排障价值低。
     }
 
     /** 已经提示过的「规则没命中」，避免 1.2 秒一次的循环把日志刷爆。 */
@@ -391,8 +545,14 @@ public final class UiController {
         }
     }
 
-    private static void hit(String rule, View v, Activity a) {
-        String k = rule + "@" + a.getClass().getSimpleName();
+    private static void hit(String label, String rule, View v, Activity a) {
+        /*
+         * 去重键带上 rule：换宿主版本时最需要知道的是「这个槽位到底是哪条锚点在撑着」。
+         * 只按槽位去重的话，一个槽位的多条候选规则里谁生效了完全看不出来 ——
+         * 实测 7.4.7.32 上 plbar/right/plprogress 的类名规则全部落空，只有 id 规则命中，
+         * 这类「单点依赖」正是下次升级最可能挂掉的地方。
+         */
+        String k = label + (rule == null ? "" : "|" + rule) + "@" + a.getClass().getSimpleName();
         if (MISS_LOGGED.add(k)) {
             logFile("HIT " + k + " -> " + v.getClass().getName());
         }
@@ -441,6 +601,8 @@ public final class UiController {
      * 每个槽位都会提前 continue，一次遍历几乎不产生开销。
      */
     public static void onViewAttached() {
+        // 每一处挂载都推进序号：周期循环据此判断「树是否变过」，没变就不再做全树匹配。
+        sAttachSeq++;
         if (sFastApplyPending) {
             return;
         }
@@ -467,6 +629,106 @@ public final class UiController {
                 sFastApplyCount++;
             }
         });
+    }
+
+    /** 「可见性变化」事件计数，用于 perf 日志确认钩子频率是否可接受。 */
+    private static int sPerfVisBumps;
+    /** 每帧把被宿主改回可见的隐藏项重新藏起来的次数（诊断：该值高说明宿主在跟我们抢）。 */
+    private static int sPerfVisEnforced;
+
+    /**
+     * 已有视图由不可见变成可见时调用（RGModule hook {@code View.setVisibility}）。
+     *
+     * <p><b>这是轮询架构唯一收不到、又必须知道的事件。</b>
+     * 红果的剧集是纵向预加载的：下一集的控件早已 inflate 并挂载，只是 GONE；
+     * 切集时宿主**复用同一批实例**、只把可见性改回 VISIBLE ——
+     * 没有新视图挂载，{@link #onViewAttached} 不会被调用，
+     * 于是"换了一集但界面没变过"的判断成立，模块只维护着上一集那套视图，
+     * 新一集的控件就亮着（历史 bug「切集漏压 / 切下一集组件又冒出来」）。
+     *
+         * <p>以前只能靠「压暗生效就每轮全量重扫」兜住，代价是稳态每分钟 50~89 次全树扫描。
+     * 补上这个事件后，兜底条件可以去掉：切集时序号变、下一轮立刻全量；稳态没有事件、
+     * 只做 O(K) 重写。
+     *
+     * <p><b>必须极轻</b>：这是全进程每个 setVisibility 都会走的点。只做两次 volatile
+     * 读 + 一次自增，不加锁、不分配、不取 Context。
+     */
+    public static void onViewVisibilityChanged(View v, int visibility) {
+        if (visibility != View.VISIBLE) {
+            return;              // 只有「变可见」才可能冒出未受管的实例
+        }
+        if (sTop == null) {
+            return;              // 没有前台页面时不需要任何重算
+        }
+        /*
+         * 只要「已经量过尺寸」的视图。
+         *
+         * 实测噪声主要来自 0x0 的节点：宿主在 inflate / 绑定数据的过程中会先把一批控件
+         * 置为 VISIBLE，此时它们还没布局（ScaleTextView 0x0、VerticalFlipper 0x0、
+         * DragonLoadingFrameLayout 0x0 …）。这类变化随后一定会伴随挂载或再次可见，
+         * 不需要单独触发一次全量重扫。
+         *
+         * 真正要接住的「切集复用实例」不会漏：预加载页的控件是**已布局、只是 y 在屏外**，
+         * 宽高都 > 0（实测 v.getWidth()/getHeight() 均有值）。
+         */
+        if (v.getWidth() <= 0 || v.getHeight() <= 0) {
+            return;
+        }
+        /*
+         * 只认「落在浮层根子树里」的可见性变化。
+         *
+         * 剩下的长尾噪声与模块无关：底部标签栏、点赞按钮动画、跑马灯、封面图
+         * （实测 vis: BottomTabFrameLayout / ssbiz.like.ui.b / SubscribeMarqueeTextView /
+         * SimpleDraweeView 1200x2670 …）。它们每 1.2 秒就会翻一次，
+         * 如果都算「树变了」，全量判定会永远为真，等于没优化。
+         *
+         * 而真正要接住的场景恰好都在浮层根里：播放页的顶栏/右侧栏/底部信息区
+         * 就是 i3y / i3x / i5d 的子树，切集时宿主复用的就是这一批实例。
+         * 首页卡片靠 onAttachedToWindow（列表滚动必然有新 item 挂载）覆盖。
+         */
+        if (!underWatchRoot(v)) {
+            return;
+        }
+        sPerfVisBumps++;
+        // 诊断：把「是谁在翻可见性」按种类各记一行（每种一条，不会刷屏）。
+        // 用来判断这个事件是有效信号还是噪声 —— 噪声太多的话全量判定要换成别的信号。
+        if (VIS_SPECIES.size() < 12) {
+            String cn = v.getClass().getName();
+            if (VIS_SPECIES.add(cn)) {
+                logFile("vis: " + cn + " " + v.getWidth() + "x" + v.getHeight());
+            }
+        }
+        sAttachSeq++;
+    }
+
+    private static final java.util.HashSet<String> VIS_SPECIES = new java.util.HashSet<>();
+
+    /**
+     * 视图是否位于「浮层根」子树内。
+     *
+     * <p>浮层根（i3y / i3x / i5d）是宿主存放全部播放器界面控件的地方，
+     * 也是切集时被复用、被重新显示的那一片。只有落在这里的可见性变化才值得
+     * 触发一次全量重匹配；其余（底栏、点赞动画、封面图）与模块无关。
+     *
+     * <p>根列表还没收集到时**放行**（宁可多扫一次，也不能漏）——
+     * 每页第一次应用就会把根列表填上，之后一直是精确的。
+     */
+    private static boolean underWatchRoot(View v) {
+        List<View> roots = sRootsCache;
+        if (roots == null || roots.isEmpty()) {
+            return true;
+        }
+        View cur = v;
+        for (int i = 0; i < 24 && cur != null; i++) {
+            for (int k = 0, kn = roots.size(); k < kn; k++) {
+                if (roots.get(k) == cur) {
+                    return true;
+                }
+            }
+            ViewParent p = cur.getParent();
+            cur = (p instanceof View) ? (View) p : null;
+        }
+        return false;
     }
 
     /**
@@ -501,14 +763,58 @@ public final class UiController {
                         } catch (Throwable ignored) {
                         }
                     }
+                    long now = SystemClock.uptimeMillis();
+                    boolean full;
+                    if (pauseRestoreFor(fg)) {
+                        full = true;
+                    } else {
+                        Activity ma = sManagedAct == null ? null : sManagedAct.get();
+                        /*
+                         * 全量重匹配的触发条件。
+                         *
+                         * <p><b>v3.62 起不再「压暗生效就每轮全量」。</b>那段兜底是为了修
+                         * 「切集漏压」：红果的剧集是纵向预加载的（下一页控件早已挂载、
+                         * 只是 y 在屏外），换集时没有任何新视图挂载，挂载序号不变，
+                         * 于是只压到了上一集那套。
+                         *
+                         * <p>根因是「已有视图由不可见变成可见」这个事件收不到，只能用轮询兜。
+                         * 现在补了 {@code View.setVisibility} 钩子（见 onViewVisibilityChanged），
+                         * 这个事件会推进 {@link #sAttachSeq}，于是：
+                         * <ul>
+                         *   <li>切集 → 宿主把新一集那批控件置为 VISIBLE → 序号变 → 下一轮立刻全量；</li>
+                         *   <li>稳态看视频 → 没有任何可见性变化 → 序号不变 → 只做 O(K) 重写。</li>
+                         * </ul>
+                         * 实测稳态从 50~89 次全量/分钟降到接近 0。
+                         */
+                        full = ma != fg
+                                || sManagedSeq != sAttachSeq
+                                || now - sLastFullAt >= FULL_SAFETY_MS;
+                    }
                     try {
-                        applyOverlays(fg);
+                        if (full) {
+                            applyOverlays(fg);
+                        } else {
+                            // 没有新视图、配置也没变：只重写上次命中的那批视图（O(K)）。
+                            applyManaged();
+                            View decor = fg.getWindow() == null
+                                    ? null : fg.getWindow().getDecorView();
+                            refreshTreeAlpha(decor);
+                            // 轻量路径也跑一次备案号自检：稳态下可能长时间没有全量，
+                            // 否则「到底有没有藏住」这条证据会一直断档。
+                            auditWatermark(decor, fg);
+                            if (decor instanceof ViewGroup) {
+                                applyIdleClear((ViewGroup) decor, fg);
+                            }
+                            applyNavAutoHide(fg);
+                            applyStatusBarAutoHide(fg);
+                        }
                     } catch (Throwable ignored) {
                     }
                     sLoopApplyCount++;
+                    maybeLogPerf(now);
                     // 设置弹层若直接挂在 DecorView 上（不是 Dialog），靠这个循环兜住注入
                     try {
-                        SheetEntry.tryInject(fg, fg.getWindow().getDecorView());
+                        SheetEntry.tryInjectThrottled(fg, fg.getWindow().getDecorView());
                     } catch (Throwable ignored) {
                     }
                 }
@@ -520,11 +826,41 @@ public final class UiController {
     /** 设置面板改动后重新应用。 */
     public static void refresh(Activity a) {
         try {
+            sManagedSeq = -1;   // 配置变了，下一轮必须全量重匹配
             applyStatusBar(a);
             applyOverlays(a);
         } catch (Throwable t) {
             Log.e(TAG, "refresh failed", t);
         }
+    }
+
+    /** 每分钟落一行工作量统计（验收口径：遍历次数 / 节点数 / 全量与缓存次数）。 */
+    private static void maybeLogPerf(long now) {
+        if (sPerfSince == 0L) {
+            sPerfSince = now;
+            return;
+        }
+        if (now - sPerfSince < 60000L) {
+            return;
+        }
+        int full = sPerfFull;
+        int cached = sPerfCached;
+        int traversals = sPerfTraversals;
+        int nodes = sPerfNodes;
+        sPerfFull = 0;
+        sPerfCached = 0;
+        sPerfTraversals = 0;
+        sPerfNodes = 0;
+        sPerfSince = now;
+        logFile("perf 60s: full=" + full + " cached=" + cached
+                + " traversals=" + traversals + " nodes=" + nodes
+                + " managed=" + MANAGED.size()
+                + " treeAlpha=" + TREE_ALPHA.size()
+                + " visBumps=" + sPerfVisBumps
+                + " visEnforce=" + sPerfVisEnforced
+                + " logDrop=" + sLogDropped);
+        sPerfVisBumps = 0;
+        sPerfVisEnforced = 0;
     }
 
     /**
@@ -634,11 +970,60 @@ public final class UiController {
             if (Boolean.TRUE.equals(SB_HIDDEN_MARK.get(a))) {
                 setSystemBarVisible(a, true);
                 SB_HIDDEN_MARK.remove(a);
+                SB_ASSERT_AT.remove(a);
             }
             return;
         }
+        /*
+         * 去重：只有「当前确实没藏」或「到了复查时间」才下发。
+         *
+         * 旧实现每 1.2 秒无条件调 setSystemBarsBehavior + hide（两个跨进程 Binder），
+         * 一分钟 100 次、永不停止 —— 会持续唤醒 system_server（同机实测其 CPU 31%）。
+         * 现在稳态下每分钟最多十来次；系统真把状态栏放回来时，insets 会变，
+         * 下一轮立刻重新藏，不会漏。
+         */
+        long now = SystemClock.uptimeMillis();
+        Long at = SB_ASSERT_AT.get(a);
+        boolean due = (at == null) || (now - at >= BAR_ASSERT_MS);
+        if (!due && statusBarHiddenNow(a)) {
+            return;
+        }
         setSystemBarVisible(a, false);
+        SB_ASSERT_AT.put(a, now);
         SB_HIDDEN_MARK.put(a, Boolean.TRUE);
+    }
+
+    /** 复查间隔：即使自认为是隐藏态，也定期重新下发一次，防止系统静默恢复。 */
+    private static final long BAR_ASSERT_MS = 5000L;
+    private static final WeakHashMap<Activity, Long> SB_ASSERT_AT = new WeakHashMap<>();
+
+    /**
+     * 系统状态栏当前是否处于隐藏态。
+     *
+     * <p>与 {@link #navBarHiddenNow} 同一套哲学：先看归属标记（最可靠），
+     * 再用 insets 兜底。不能只看 {@code isVisible} —— 隐藏后 insets 高度会归零，
+     * 单看 isVisible 会在部分机型上误报。
+     */
+    private static boolean statusBarHiddenNow(Activity a) {
+        if (Boolean.TRUE.equals(SB_HIDDEN_MARK.get(a))) {
+            return true;
+        }
+        try {
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor == null) {
+                return false;
+            }
+            WindowInsets wi = decor.getRootWindowInsets();
+            if (wi == null) {
+                return false;
+            }
+            if (!wi.isVisible(WindowInsets.Type.statusBars())) {
+                return true;
+            }
+            return wi.getInsets(WindowInsets.Type.statusBars()).top <= 0;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     /** 上一次写进日志的状态栏快照，只在变化时落盘，避免每次 onResume 都刷一行。 */
@@ -757,6 +1142,10 @@ public final class UiController {
             applyNavAutoHide(a);
         applyStatusBarAutoHide(a);
             logApplyCost(SystemClock.uptimeMillis() - t0, 0);
+            // 暂停还原态不是「受管状态」，缓存必须失效；恢复播放时重新全量匹配。
+            MANAGED.clear();
+            sManagedSeq = -1;
+            sPerfFull++;
             return;
         }
         if (sPauseRestored) {
@@ -772,51 +1161,14 @@ public final class UiController {
         // 把所有「要匹配的东西」汇成一张任务表，**一次全树遍历**全部搞定。
         // 合并前是「每条规则各自遍历一遍全树」（11 个槽位 × 2~3 条规则 ≈ 20~40 次遍历），
         // 单次应用 13~19ms 主要就耗在这里。
-        List<Task> tasks = new ArrayList<>();
         List<TaskGroup> groups = new ArrayList<>();
-
-        for (int i = 0; i < Config.SLOT_KEYS.length; i++) {
-            String key = Config.SLOT_KEYS[i];
-            boolean hide = Config.overlayHide(a, key);
-            int alpha = Config.overlayAlpha(a, key);
-            if (!hide && alpha >= 100 && global >= 100) {
-                continue;   // 没勾隐藏、自身不透明、全局也没拉低 → 保持宿主原样
-            }
-            TaskGroup g = new TaskGroup("[slot]" + key,
-                    "[slot]" + key + " " + join(Config.SLOT_RULES[i]));
-            groups.add(g);
-            // 全局系数**不在这里乘**：命中视图可能已经被「层级别」整体降过一次
-            // （见 applyLayerAlpha），在这里再乘会平方。统一放到命中后的
-            // allocateGlobal 里按「是否已在被降层内」分配。
-            int eff = alpha;
-            // 同款商品入口照自定义清单的语义用 GONE：它是一条独立的胶囊，
-            // 保留 INVISIBLE 占位会在「全屏观看」和剧名之间留出一道空白。
-            boolean goneSlot = "seedentry".equals(key);
-            for (String rule : Config.SLOT_RULES[i]) {
-                addTask(tasks, g, rule, hide, eff, goneSlot);
-            }
-        }
-
-        for (String[] it : Config.overlayList(a)) {
-            boolean hide = "1".equals(it[1]);
-            int alpha = 100;
-            try {
-                alpha = Integer.parseInt(it[2]);
-            } catch (Throwable ignored) {
-            }
-            if (!hide && alpha >= 100 && global >= 100) {
-                continue;
-            }
-            TaskGroup g = new TaskGroup("[list]" + it[0], "[list]" + it[0]);
-            groups.add(g);
-            // 自定义清单项用 GONE：用户单独挑出来要藏的就是小件，
-            // 藏了还留一块占位空缺会看着别扭（v2.67 用户反馈）。
-            addTask(tasks, g, it[0], hide, alpha, true);
-        }
+        List<Task> tasks = buildTasks(a, global, groups);
 
         IdentityHashMap<View, int[]> desired = new IdentityHashMap<>();
         if (!tasks.isEmpty()) {
+            sIdCrosscheck = ID_CHECKED.add(a.getClass().getName());
             runMatch(root, tasks, size, desired, null, a);
+            sIdCrosscheck = false;
             for (TaskGroup g : groups) {
                 if (g.hits == 0) {
                     miss(g.missLabel, a);
@@ -846,32 +1198,147 @@ public final class UiController {
             global = 100;
         }
         /*
-         * 界面透明度（视频除外）：以视频容器为锚点，把它所在路径上每一层的
-         * 兄弟节点整体降透明 —— 见 collectOverlayLayers 的注释。
+         * 界面透明度（视频除外）：
          *
-         * 命中槽位的视图如果已经落在这些层里，就不再乘一次全局系数（否则平方）；
-         * 只有在层外的（比如页面根之外的顶部导航栏）才按旧规则单独乘。
+         * 旧实现按「视频容器的兄弟层」收浮层，实测两版都只收到 Decor 级全屏空壳
+         * （FrameLayout 1200x2670 / NavigationView / ViewStub），压了毫无变化 ——
+         * 真正要压的右侧互动栏、底部信息条根本不在视频的兄弟位置。
+         *
+         * 现在分两步：
+         *   1) 槽位（组件显隐 / 单项透明度 / 自定义清单）照旧各自乘全局系数；
+         *   2) 浮层根容器（7.4.7.32 的 i3x / i3y）子树里，**逐节点**压暗，
+         *      兜住那些没有规则覆盖的自绘文字（见下面的 applyTreeAlpha）。
          */
-        IdentityHashMap<View, Boolean> layers = collectOverlayLayers(root, global < 100);
-        if (global < 100) {
-            for (IdentityHashMap.Entry<View, int[]> e : desired.entrySet()) {
-                int[] d = e.getValue();
-                if (d[0] == 0 && !underAnyLayer(e.getKey(), layers)) {
-                    d[1] = d[1] * global / 100;
-                }
+        // 浮层根：全量路径**必须重新收集**。
+        // 之前这里用了缓存，结果多页预加载时缓存可能指向上一集的实例（它对旧实例
+        // 仍然是 allAttached），于是底部信息区（i5d 那棵树）根本没被压 ——
+        // 用户看到的就是「剧名和选集条又变回 100%」。缓存只用于轻量路径与事件过滤。
+        List<View> overlayRoots = collectOverlayRoot(root, global < 100);
+        sRootsDecor = new java.lang.ref.WeakReference<>(root);
+        sRootsCache = overlayRoots;
+        boolean dimAny = global < 100;
+        for (IdentityHashMap.Entry<View, int[]> e : desired.entrySet()) {
+            int[] d = e.getValue();
+            if (d[0] != 0) {
+                continue;
+            }
+            if (global < 100) {
+                // 单项透明度也是百分比，和全局一样走曲线，避免两套语义
+                d[1] = Math.round(d[1] * alphaFactor(global));
+            }
+            if (d[1] < 100) {
+                dimAny = true;   // 只设了单项透明度、全局 100% 时也要保持
             }
         }
-        applyDesired(root, desired);
-        // 顺序很重要：层级别必须**最后**写。槽位里也包含 i47（底部进度条容器）这类
-        // 本身就是层的节点，先写层会被 applyDesired 按槽位透明度覆盖回 1.0，
-        // 表现就是「除了进度条，别的都淡了」。
-        applyLayerAlpha(layers, global / 100f);
+        // 嵌套目标只保留最外层，否则父子各乘一次就是 0.775²≈0.6（见方法注释）
+        dropNestedDimTargets(desired);
+        applyDesiredDelta(desired);
+        /*
+         * 浮层区整体压暗：不能压容器本身 —— 实测宿主会持续把控制栏容器的 alpha
+         * 重置回 1.0，写进去等于没写（这就是「透明度怎么拉都不动」的真正原因）。
+         * 改成对容器子树里的**每个绘制节点**（叶子视图 / 有背景的容器）单独 setAlpha：
+         * 这些控件的 alpha 宿主不碰，写一次就能保持。
+         * 播放页有两个平级容器（i3y 顶部/右侧、i5d 底部信息与选集），都要压。
+         * 弹幕子树整段跳过（弹幕有自己的透明度设置，不归这里管）。
+         *
+         * 关掉时才还原。**找不到根容器不还原** —— 页面切换、控件暂时收起、
+         * 刚 inflate 还没量尺寸都会让本轮结果为 null，这时候把上一轮压好的
+         * alpha 还回去，视觉上就是「每次返回都闪一下亮度」。
+         */
+        if (global >= 100) {
+            restoreTreeAlpha();
+        } else if (overlayRoots != null && !overlayRoots.isEmpty()) {
+            float factor = alphaFactor(global);
+            IdentityHashMap<View, Boolean> blocked = collectDimAncestors(desired);
+            for (View r : overlayRoots) {
+                applyTreeAlpha(r, factor, desired, 0, blocked);
+            }
+        }
+        auditDimTargets(desired, global);
+        auditWatermark(root, a);
+        // 进入浮层后「永久固定」：绘制前校准一次，宿主自己淡入/重置也压得住。
+        ensurePreDrawAlpha(root, dimAny);
         long costWrite = SystemClock.uptimeMillis() - t1;
         applyBottomTabs(root, a);
         applyIdleClear(root, a);
         applyNavAutoHide(a);
         applyStatusBarAutoHide(a);
         logApplyCost(SystemClock.uptimeMillis() - t0, costWrite);
+
+        // 记下「这一轮到底管了哪些视图」。下一轮若没有新视图挂载，只重写这批即可。
+        perfTraversal();
+        MANAGED.clear();
+        MANAGED.putAll(desired);
+        sManagedFactor = alphaFactor(global);
+        sManagedAct = new WeakReference<>(a);
+        sManagedSeq = sAttachSeq;
+        sLastFullAt = SystemClock.uptimeMillis();
+        sPerfFull++;
+    }
+
+    /**
+     * 「界面透明度」滑杆值 → 实际 alpha 系数。
+     *
+     * <p>直接用百分比（29% 就是 0.29）在真机上过低：底部剧名的白字只剩
+     * 73/255 亮度，用户反馈「29% 完全不显示、完全看不清」。这里改开方映射 ——
+     * 0 仍然是完全隐藏、100% 不变，中间段整体抬高：
+     * 29% → 约 54%，50% → 约 71%，既明显变淡又保证可读。
+     */
+    private static float alphaFactor(int v) {
+        if (v >= 100) {
+            return 1f;
+        }
+        if (v <= 0) {
+            return 0f;
+        }
+        return (float) Math.sqrt(v / 100.0);
+    }
+
+    /**
+     * 把所有要匹配的东西汇成任务表：内置槽位 + 自定义清单。
+     * 全量与子树应用共用，保证两边的匹配语义完全一致。
+     */
+    private static List<Task> buildTasks(Activity a, int global, List<TaskGroup> groups) {
+        List<Task> tasks = new ArrayList<>();
+        for (int i = 0; i < Config.SLOT_KEYS.length; i++) {
+            String key = Config.SLOT_KEYS[i];
+            boolean hide = Config.overlayHide(a, key);
+            int alpha = Config.overlayAlpha(a, key);
+            if (!hide && alpha >= 100 && global >= 100) {
+                continue;   // 没勾隐藏、自身不透明、全局也没拉低 → 保持宿主原样
+            }
+            TaskGroup g = new TaskGroup("[slot]" + key,
+                    "[slot]" + key + " " + join(Config.SLOT_RULES[i]));
+            groups.add(g);
+            // 全局系数**不在这里乘**：命中视图可能已经被「浮层区逐节点压暗」压过一次
+            // （见 applyTreeAlpha），在这里再乘会平方。统一放到命中后的
+            // allocateGlobal 里按「是否已由槽位接管」分配。
+            int eff = alpha;
+            // 同款商品入口 / 直播卡片用 GONE：它们都是独立整块，
+            // 保留 INVISIBLE 占位会在信息流里留出一道空白。
+            boolean goneSlot = "seedentry".equals(key) || "live".equals(key);
+            for (String rule : Config.SLOT_RULES[i]) {
+                addTask(tasks, g, rule, hide, eff, goneSlot);
+            }
+        }
+
+        for (String[] it : Config.overlayList(a)) {
+            boolean hide = "1".equals(it[1]);
+            int alpha = 100;
+            try {
+                alpha = Integer.parseInt(it[2]);
+            } catch (Throwable ignored) {
+            }
+            if (!hide && alpha >= 100 && global >= 100) {
+                continue;
+            }
+            TaskGroup g = new TaskGroup("[list]" + it[0], "[list]" + it[0]);
+            groups.add(g);
+            // 自定义清单项用 GONE：用户单独挑出来要藏的就是小件，
+            // 藏了还留一块占位空缺会看着别扭（v2.67 用户反馈）。
+            addTask(tasks, g, it[0], hide, alpha, true);
+        }
+        return tasks;
     }
 
     /**
@@ -955,8 +1422,27 @@ public final class UiController {
      * 可见性归属规则与 applyDesired 相同：只在「我们要藏」与
      * 「恢复我们自己藏过的」两种情况下动手，宿主自己的行为一律不碰。
      */
+    /** 底部标签缓存：容器与 tab 实例稳定，重建（实例摘下窗口）后才重新解析。 */
+    private static final WeakHashMap<ViewGroup, List<View>> TAB_CACHE = new WeakHashMap<>();
+
+    private static boolean allAttached(List<View> views) {
+        if (views == null || views.isEmpty()) {
+            return false;
+        }
+        for (View v : views) {
+            if (v == null || !v.isAttachedToWindow()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static void applyBottomTabs(ViewGroup root, Activity a) {
-        List<View> tabs = bottomTabItems(root);
+        List<View> tabs = TAB_CACHE.get(root);
+        if (!allAttached(tabs)) {
+            tabs = bottomTabItems(root);
+            TAB_CACHE.put(root, tabs);
+        }
         if (tabs.isEmpty()) {
             return;
         }
@@ -976,7 +1462,7 @@ public final class UiController {
                     // 只藏宿主正常显示的；原值必然是 VISIBLE，恢复时直接置回即可
                     tab.setTag(TAG_BTAB_WEHID, Boolean.TRUE);
                     tab.setVisibility(View.GONE);
-                    hit("[btab]" + label, tab, a);
+                    hit("[btab]" + label, "btab:" + label, tab, a);
                 }
             } else if (!want && weHid) {
                 tab.setTag(TAG_BTAB_WEHID, null);
@@ -1036,6 +1522,17 @@ public final class UiController {
      * 被藏掉的是公共祖先容器 —— 所以必须用 isShown()（沿祖先链）判断，
      * 配合「屏幕内坐标」排除页外预 inflation 实例。
      */
+    /** 清屏参考视图缓存：实例仍挂在窗口上就直接复用，不再每轮做全树解析。 */
+    private static final WeakHashMap<ViewGroup, List<View>> CS_REFS = new WeakHashMap<>();
+    private static final WeakHashMap<ViewGroup, List<View>> CS_RIGHT = new WeakHashMap<>();
+    /** 右侧栏解析时的挂载序号：空结果也缓存，避免每轮重复做 4 次全树扫描。 */
+    private static final WeakHashMap<ViewGroup, Long> CS_RIGHT_SEQ = new WeakHashMap<>();
+    /** 右侧栏上次解析时刻（空结果重试用）。 */
+    private static final WeakHashMap<ViewGroup, Long> CS_RIGHT_AT = new WeakHashMap<>();
+    /** 清屏探测节流：清屏状态变化是秒级操作，5 秒探测一次足够。 */
+    private static final WeakHashMap<Activity, Long> CS_PROBE_AT = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, Boolean> CS_PROBE_LAST = new WeakHashMap<>();
+
     private static boolean clearScreenOn(ViewGroup root, Activity a, int[] size, StringBuilder dbg) {
         /*
          * 「清屏是否开启」不能只看控制栏那几条参考视图是否 !isShown()。
@@ -1051,12 +1548,20 @@ public final class UiController {
          * 找不到右侧互动栏（如首页某些卡片）时返回 false，即不认为是清屏 —— 宁可不隐藏。
          */
         boolean rightHidden = rightColumnHidden(root, size, dbg);
-        List<View> refs = new ArrayList<>();
-        resolveInto(root, "cls:com.dragon.read.component.shortvideo.danmaku.PublishDanmakuEntranceView",
-                size, refs);
-        resolveInto(root, "cls:com.dragon.read.component.shortvideo.impl.comment.view.InfoPanelHotCommentView",
-                size, refs);
-        resolveInto(root, "id:g41", size, refs);
+        /*
+         * 参考视图按「是否仍挂在窗口上」缓存：页面没有重建时，每轮只做 O(1) 的
+         * isShown() 读取；只有实例被摘下窗口才重新解析。原实现每 1.2 秒做 4 次全树遍历。
+         */
+        List<View> refs = CS_REFS.get(root);
+        if (!allAttached(refs)) {
+            refs = new ArrayList<>();
+            resolveInto(root, "cls:com.dragon.read.component.shortvideo.danmaku.PublishDanmakuEntranceView",
+                    size, refs);
+            resolveInto(root, "cls:com.dragon.read.component.shortvideo.impl.comment.view.InfoPanelHotCommentView",
+                    size, refs);
+            resolveInto(root, "id:g41", size, refs);
+            CS_REFS.put(root, refs);
+        }
         for (View v : refs) {
             int[] loc = new int[2];
             v.getLocationOnScreen(loc);
@@ -1091,8 +1596,53 @@ public final class UiController {
      * 而 y 实测保留完好（三份 -234/2436/5106），见方法体内注释。
      */
     private static boolean rightColumnHidden(ViewGroup root, int[] size, StringBuilder dbg) {
-        List<View> bars = collectByClassSuffix(root,
-                "com.dragon.read.component.shortvideo.impl.rightview.ShortSeriesRightView");
+        List<View> bars = CS_RIGHT.get(root);
+        Long cachedSeq = CS_RIGHT_SEQ.get(root);
+        Long cachedAt = CS_RIGHT_AT.get(root);
+        long now = SystemClock.uptimeMillis();
+        /*
+         * 空结果不能只按挂载序号缓存：进页面那一刻右侧栏往往还没挂上，
+         * 一旦把「空」缓存下来、而之后又没有任何挂载事件，就会永远解析不到
+         * （实测 idle dbg 的 cs 恒为 false，就是这么来的）。
+         * 这里对空结果加 3 秒重试，既不会每轮全树扫描，又能自愈。
+         */
+        boolean stale = cachedAt == null || now - cachedAt >= 3000L;
+        if (!allAttached(bars) && (cachedSeq == null || cachedSeq.longValue() != sAttachSeq || stale)) {
+            CS_RIGHT_SEQ.put(root, sAttachSeq);
+            CS_RIGHT_AT.put(root, now);
+            /*
+             * 必须和「右侧互动栏」槽位用同一套锚点。
+             *
+             * <p>这里原先写死旧类名 {@code ShortSeriesRightView}，7.4.7.32 上
+             * 该类仍在包里但**已不出现在视图树**（槽位实际靠 {@code id:hlg} 命中）。
+             * 于是 collectByClassSuffix 永远返回空 → 本方法恒 false →
+             * {@link #clearScreenOn} 恒 false → 「清屏 10 秒自动收起」永远不触发。
+             * 这就是「清屏省心看着失效」的真正原因：判据和匹配规则脱节了。
+             */
+            List<View> all = new ArrayList<>();
+            for (int i = 0; i < Config.SLOT_KEYS.length; i++) {
+                if (!"right".equals(Config.SLOT_KEYS[i])) {
+                    continue;
+                }
+                for (String rule : Config.SLOT_RULES[i]) {
+                    List<View> one = new ArrayList<>();
+                    try {
+                        resolveInto(root, rule, size, one);
+                    } catch (Throwable ignored) {
+                    }
+                    for (View v : one) {
+                        if (!all.contains(v)) {
+                            all.add(v);
+                        }
+                    }
+                }
+                break;
+            }
+            bars = all;
+            CS_RIGHT.put(root, bars);
+            // 一次性证据：右侧栏到底解析到几个实例。0 说明锚点又和宿主脱节了。
+            logFile("cs-right: n=" + bars.size() + " @" + size[0] + "x" + size[1]);
+        }
         for (View v : bars) {
             int[] loc = new int[2];
             v.getLocationOnScreen(loc);
@@ -1119,6 +1669,9 @@ public final class UiController {
 
     /** 触摸即时恢复（onTouch 在 ACTION_DOWN 时调用，不等周期循环）。 */
     private static void restoreIdleHidden(Activity a) {
+        FORCED_CS.remove(a);
+        FORCED_HIDE_SEQ.remove(a);
+        FORCED_HIDE_AT.remove(a);
         List<View> hid = IDLE_HIDDEN.remove(a);
         if (hid == null || hid.isEmpty()) {
             return;
@@ -1198,11 +1751,48 @@ public final class UiController {
      * 与清屏的宿主行为互不冲突：宿主藏的我们不动，我们藏的靠触摸恢复。
      */
     private static void applyIdleClear(ViewGroup root, Activity a) {
+        /*
+         * 双指清屏是用户的持久意图：切集/宿主重建整层视图后，新冒出来的控件
+         * 必须继续收起，直到用户缩小或轻点恢复。这里按挂载序号做增量重扫：
+         * 没有新视图挂载时不做任何全树遍历，切集（有新视图）时才重扫一次。
+         */
+        if (Boolean.TRUE.equals(FORCED_CS.get(a))) {
+            /*
+             * 两个触发条件，缺一不可：
+             *   1) 有新的视图挂载（宿主重建整层浮层）→ 立刻重藏，零延迟；
+             *   2) 距上次重藏超过 FORCED_REHIDE_MS → 兜底。
+             * 第 2 条是修「切下一集清屏丢了」的关键：切集时宿主通常只把
+             * 复用实例的可见性改回 VISIBLE，不会触发任何挂载事件。
+             */
+            Long seq = FORCED_HIDE_SEQ.get(a);
+            Long at = FORCED_HIDE_AT.get(a);
+            long now = SystemClock.uptimeMillis();
+            boolean newViews = seq == null || seq.longValue() != sAttachSeq;
+            boolean stale = at == null || now - at >= FORCED_REHIDE_MS;
+            if (newViews || stale) {
+                /*
+                 * 先清扫失效记录：连续追剧几十集时宿主会不断换掉整页实例，
+                 * 不扫的话 IDLE_HIDDEN 会一直强引用已摘下的旧视图（内存泄漏）。
+                 * 这一步只判「还挂着 + 仍是我们设的 INVISIBLE」，开销 O(K)。
+                 */
+                sweepIdleRecord(a);
+                int n = hideControlsNow(a, root);
+                FORCED_HIDE_SEQ.put(a, sAttachSeq);
+                FORCED_HIDE_AT.put(a, now);
+                if (n > 0) {
+                    logFile("pinch: re-hide " + n);
+                }
+            }
+            return;
+        }
         if (!isPlayPage(a)) {
             return;
         }
         if (!Config.idleHideOn(a)) {
-            restoreIdleHidden(a);   // 开关刚关：已收起的立即恢复
+            // 双指清屏是独立意图，不因「清屏后自动收起」关闭而被撤销
+            if (!Boolean.TRUE.equals(FORCED_CS.get(a))) {
+                restoreIdleHidden(a);
+            }
             return;
         }
         List<View> hid = IDLE_HIDDEN.get(a);
@@ -1223,7 +1813,16 @@ public final class UiController {
         }
         int[] size = screenSize(a, root);
         StringBuilder dbg = new StringBuilder();
-        boolean cs = clearScreenOn(root, a, size, dbg);
+        long nowProbe = SystemClock.uptimeMillis();
+        Long probedAt = CS_PROBE_AT.get(a);
+        boolean cs;
+        if (probedAt != null && nowProbe - probedAt < 5000L) {
+            cs = Boolean.TRUE.equals(CS_PROBE_LAST.get(a));
+        } else {
+            cs = clearScreenOn(root, a, size, dbg);
+            CS_PROBE_AT.put(a, nowProbe);
+            CS_PROBE_LAST.put(a, cs);
+        }
         long bucket = SystemClock.uptimeMillis() / 60000L;
         if (bucket != LAST_IDLE_DBG) {
             LAST_IDLE_DBG = bucket;
@@ -1258,6 +1857,18 @@ public final class UiController {
             return;
         }
 
+        int hidden = hideControlsNow(a, root);
+        if (hidden > 0) {
+            logFile("idle: clear-screen " + (idleHideMs(a) / 1000) + "s -> hide " + hidden);
+        }
+    }
+
+    /**
+     * 把当前屏上可见的槽位/清单控件收起（INVISIBLE，保留占位），记进 IDLE_HIDDEN。
+     * 返回本次新藏的数量。清屏空闲计时与双指清屏共用同一套逻辑。
+     */
+    private static int hideControlsNow(Activity a, ViewGroup root) {
+        int[] size = screenSize(a, root);
         // 同样汇成任务表，一次遍历收齐（合并前这里是 20~40 次全树遍历）
         List<Task> tasks = new ArrayList<>();
         TaskGroup g = new TaskGroup("", "");
@@ -1271,6 +1882,7 @@ public final class UiController {
         }
         // 清屏后仍留在屏上的：顶栏（plbar 已含）、选集条（id:hh 已含）之外，还有细进度条
         addTask(tasks, g, "id:i47", false, 100);
+        addTask(tasks, g, "id:i97", false, 100);   // 7.4.7.32 的进度条容器
         List<View> targets = new ArrayList<>();
         runMatch(root, tasks, size, null, targets, null);
         List<View> toHide = new ArrayList<>();
@@ -1313,7 +1925,27 @@ public final class UiController {
             }
         }
         if (toHide.isEmpty()) {
-            return;
+            return 0;
+        }
+        /*
+         * 7.4.7.32 把浮层收进了两个容器（i3y 顶部/右侧、i5d 底部），槽位规则只命中
+         * 里面的一部分节点 —— 双指清屏「藏了 9 个但还是有大片控件留着」就是这个原因。
+         * 这里把浮层根容器一并藏掉，保证真的一屏干净；根容器不含视频 Surface
+         * （collectOverlayRoot 已经过滤）。
+         */
+        List<View> roots = collectOverlayRoot(root, true);
+        if (roots != null) {
+            for (View r : roots) {
+                if (r.getVisibility() != View.VISIBLE || !r.isShown()) {
+                    continue;
+                }
+                if (Boolean.TRUE.equals(r.getTag(TAG_WEHID))) {
+                    continue;
+                }
+                if (!toHide.contains(r)) {
+                    toHide.add(r);
+                }
+            }
         }
         for (View v : toHide) {
             v.setTag(TAG_IDLE_WEHID, Boolean.TRUE);
@@ -1336,7 +1968,7 @@ public final class UiController {
             }
             IDLE_HIDDEN.put(a, merged);
         }
-        logFile("idle: clear-screen " + (idleHideMs(a) / 1000) + "s -> hide " + toHide.size());
+        return toHide.size();
     }
 
     /* ------------------------------------------------------------------ */
@@ -1495,14 +2127,29 @@ public final class UiController {
         }
         if (!NAV_HIDDEN_MARK.containsKey(a)) {
             // 首次：记一条日志便于排查是否真的生效
-            if (navBarHeight(a) > 0) {
-                logFile("nav: keep-hidden engaged (h=" + navBarHeight(a) + ")");
+            int h = navBarHeight(a);
+            if (h > 0) {
+                logFile("nav: keep-hidden engaged (h=" + h + ")");
             }
         }
-        // 无条件重新 hide：即使上一轮已经藏好，系统也可能刚把它恢复了。
-        // hide() 是幂等的，重复调用无副作用，代价远低于「漏一轮就露出小白条」。
+        /*
+         * 去重：已经藏好且未到复查时间就跳过。
+         *
+         * 旧实现每 1.2 秒无条件 hide（跨进程 Binder），一分钟 50 次、永不停止。
+         * {@link #navBarHiddenNow} 用「归属标记 + insets」判断真实状态，
+         * 系统真把它放回来时状态会变，下一轮立刻重新藏；另有 5 秒兜底复查。
+         */
+        long now = SystemClock.uptimeMillis();
+        Long at = NAV_ASSERT_AT.get(a);
+        boolean due = (at == null) || (now - at >= BAR_ASSERT_MS);
+        if (!due && navBarHiddenNow(a)) {
+            return;
+        }
         hideNavBar(a);
+        NAV_ASSERT_AT.put(a, now);
     }
+
+    private static final WeakHashMap<Activity, Long> NAV_ASSERT_AT = new WeakHashMap<>();
 
     /**
      * App 进入前台：重置压制状态。
@@ -1589,8 +2236,86 @@ public final class UiController {
         }
     }
 
-    private static void applyDesired(View v, IdentityHashMap<View, int[]> desired) {
-        int[] d = desired.get(v);
+    /**
+     * 全量应用时的「差量写」：只写目标集合 + 还原上一轮受管但本轮不再受管的视图。
+     * 不再遍历整棵树 —— 没被模块改过的视图本来就不需要碰。
+     */
+    /**
+     * 嵌套的压暗目标只保留**最外层**。
+     *
+     * <p>7.4.7.32 的右侧互动栏同时命中 `id:hlg`（外层 FrameLayout）与 `id:g8h`
+     * （内层 ConstraintLayout）——两者都会被写成 0.775，父子相乘得到 0.6，
+     * 于是右侧栏、全屏观看、作者声明、进度条比顶栏/剧名/选集条暗一档：
+     * 实测像素峰值 <b>151 vs 197</b>（全局 60% → 应为 0.7746 → 197）。
+     *
+     * <p>alpha 天生向下继承，内层再写一次就是重复。这里把内层从 desired 里摘掉，
+     * 它会走进 {@link #applyDesiredDelta} 的「不再被管理 → 还原原值」分支，
+     * 之后的透明度完全由外层那一层承担。整条链只压一次。
+     *
+     * <p>只处理「透明度」项；隐藏项（d[0]==1）不参与，否则会漏藏。
+     */
+    private static void dropNestedDimTargets(IdentityHashMap<View, int[]> desired) {
+        if (desired.size() < 2) {
+            return;
+        }
+        List<View> drop = null;
+        for (IdentityHashMap.Entry<View, int[]> e : desired.entrySet()) {
+            int[] d = e.getValue();
+            if (d == null || d[0] != 0 || d[1] >= 100) {
+                continue;
+            }
+            ViewParent p = e.getKey().getParent();
+            for (int i = 0; i < 24 && p instanceof View; i++) {
+                int[] pd = desired.get(p);
+                if (pd != null && pd[0] == 0 && pd[1] < 100) {
+                    if (drop == null) {
+                        drop = new ArrayList<>();
+                    }
+                    drop.add(e.getKey());
+                    break;
+                }
+                p = ((View) p).getParent();
+            }
+        }
+        if (drop != null) {
+            long now = SystemClock.uptimeMillis();
+            if (now - sLastNestLog >= 10000L) {
+                sLastNestLog = now;
+                StringBuilder sb = new StringBuilder("nest-drop n=" + drop.size());
+                for (int i = 0, n = Math.min(4, drop.size()); i < n; i++) {
+                    View dv = drop.get(i);
+                    sb.append(" | ").append(dv.getClass().getSimpleName())
+                            .append(' ').append(dv.getWidth()).append('x').append(dv.getHeight())
+                            .append(" a=").append(Math.round(dv.getAlpha() * 100));
+                }
+                logFile(sb.toString());
+            }
+            for (int i = 0, n = drop.size(); i < n; i++) {
+                desired.remove(drop.get(i));
+            }
+        }
+    }
+
+    private static long sLastNestLog;
+
+    private static void applyDesiredDelta(IdentityHashMap<View, int[]> desired) {
+        for (View v : MANAGED.keySet()) {
+            if (v != null && !desired.containsKey(v)) {
+                perfNode();
+                applyOne(v, null);
+            }
+        }
+        for (java.util.Map.Entry<View, int[]> e : desired.entrySet()) {
+            View v = e.getKey();
+            if (v != null) {
+                perfNode();
+                applyOne(v, e.getValue());
+            }
+        }
+    }
+
+    /** 对单个视图写入目标状态；d == null 表示「不再被管理，还原原值」。 */
+    private static void applyOne(View v, int[] d) {
         Object origTag = v.getTag(TAG_ORIG);
         if (d != null) {
             if (!(origTag instanceof float[])) {
@@ -1603,9 +2328,25 @@ public final class UiController {
                 // 自定义清单项（d[2]==1）用 GONE 不留占位；槽位/浮层维持 INVISIBLE
                 // 保留占位，避免清屏这类宿主自管浮层的重排错位（见下方说明）。
                 boolean listItem = d.length > 2 && d[2] == 1;
+                boolean liveCard = d.length > 3 && d[3] == 1;
+                boolean wasHidden = Boolean.TRUE.equals(v.getTag(TAG_WEHID));
                 v.setVisibility(listItem ? View.GONE : View.INVISIBLE);
                 v.setTag(TAG_WEHID, Boolean.TRUE);
                 v.setTag(TAG_LIST, listItem ? Boolean.TRUE : null);
+                if (liveCard) {
+                    // 只藏视图宿主仍在放直播音频：把正在播的引擎暂停掉。
+                    // 信息流里直播卡就是当前播放项，暂停所有在播引擎即可静音；
+                    // 滑到下一张普通卡时宿主会重新 play。
+                    // 直播播放器（VeLivePlayer）独立于 TTVideoEngine，单独兜底暂停。
+                    if (!wasHidden) {
+                        int n = PlayerTweaks.pauseAll();
+                        int m = PlayerTweaks.pauseLivePlayers();
+                        logFile("live: pause engines n=" + n + " live=" + m);
+                    }
+                    // 关键：不是「藏起来留一张黑页」，而是从数据源把这一项删掉。
+                    scheduleLiveItemRemoval(v);
+                    trackLivePage(v);
+                }
             } else {
                 /*
                  * 只调透明度时**不要碰 visibility**。
@@ -1636,12 +2377,19 @@ public final class UiController {
             v.setTag(TAG_WEHID, null);
             v.setTag(TAG_LIST, null);
         }
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) {
-                applyDesired(g.getChildAt(i), desired);
+    }
+
+    /** 只对上次命中的受管视图重写状态（O(K)），不遍历整棵树。 */
+    private static void applyManaged() {
+        for (java.util.Map.Entry<View, int[]> e : MANAGED.entrySet()) {
+            View v = e.getKey();
+            if (v == null || !v.isAttachedToWindow()) {
+                continue;
             }
+            perfNode();
+            applyOne(v, e.getValue());
         }
+        sPerfCached++;
     }
 
     /* ---------------- 标题行：结构定位（7.4 起类名/id 都不可用） ---------------- */
@@ -1672,7 +2420,16 @@ public final class UiController {
                                          IdentityHashMap<View, int[]> desired) {
         boolean hide = Config.overlayHide(a, "plheader");
         int alpha = Config.overlayAlpha(a, "plheader");
-        if (!hide && alpha >= 100) {
+        /*
+         * 「没做任何设置」才跳过 —— 全局透明度拉低也算设置。
+         *
+         * <p>旧判据只看单项 alpha / hide，不看全局：全局 15% 时这里直接 return，
+         * 剧名于是完全依赖「逐节点压暗」兜住。而逐节点压暗现在遇到目标层就停
+         * （保证每条分支只乘一次），剧名既不是目标、又不在目标的子树里，
+         * 就再也没人管它 —— 实测标题定格在 100%（像素峰值 255）。
+         * 把全局也算进判据后，剧名会作为正式目标进入 desired，行为可预期。
+         */
+        if (!hide && alpha >= 100 && Config.alphaPercent(a) >= 100) {
             return;   // 标题没做任何设置，不必多扫一遍
         }
         List<View> tags = new ArrayList<>();
@@ -1684,7 +2441,7 @@ public final class UiController {
             View title = titleAboveTag(tags.get(i), a, size);
             if (title != null && !desired.containsKey(title)) {
                 desired.put(title, new int[]{hide ? 1 : 0, alpha, 0});
-                hit("[slot]plheader·anchor", title, a);
+                hit("[slot]plheader·anchor", "structure:" + TAG_ROW_SUFFIX, title, a);
             }
         }
     }
@@ -1739,6 +2496,10 @@ public final class UiController {
 
     private static void scanTitleAbove(View v, int tagTop, int maxDy, int minW,
                                        View[] best, int[] bestTop) {
+        if (v == null) {
+            return;
+        }
+        perfNode();
         if (v instanceof TextView) {
             boolean ours = Boolean.TRUE.equals(v.getTag(TAG_WEHID));
             if ((v.getVisibility() == View.VISIBLE || ours)
@@ -1774,187 +2535,646 @@ public final class UiController {
 
     /* ---------------- 界面透明度：视频以外的浮层整体降透明 ---------------- */
 
-    /** 视频容器的资源 id（首页卡片与二级播放页都用 i62 包住播放器视图）。0 = 当前版本没有。 */
-    private static int sVideoBoxId = -1;
 
-    /**
-     * 记录每个被整体降过透明的层的「宿主原值 / 我们写入的值」。
-     *
-     * <p>为什么不直接 setAlpha(系数)：宿主自己也在动这些层的 alpha（控制栏淡入
-     * 淡出、选集面板弹出动画）。绝对写入会和它打架 —— 它淡到 0，我们 1.2 秒后
-     * 又按 0.4 压回去，界面就会出现「该消失的浮层一直半透明挂着」。
-     * 这里按「宿主当前值 × 系数」写，宿主一变就以新值为基准重新乘，淡出照样淡出。
-     */
-    private static final WeakHashMap<View, float[]> LAYER_ALPHA = new WeakHashMap<>();
-
-    private static int videoBoxId(View root) {
-        if (sVideoBoxId >= 0) {
-            return sVideoBoxId;
-        }
-        int id = 0;
-        try {
-            id = root.getResources().getIdentifier("i62", "id",
-                    root.getContext().getPackageName());
-        } catch (Throwable ignored) {
-        }
-        sVideoBoxId = Math.max(0, id);
-        return sVideoBoxId;
-    }
-
-    /**
-     * 收集「视频以外的浮层」。
-     *
-     * <p>锚点是 id=i62 的视频容器：把它每一层祖先的**兄弟节点**都收进来，
-     * 直到页面根（ViewPager2 / RecyclerView 的直接子节点）为止。效果：
-     * <ul>
-     *   <li>视频本身（i62 及其子树）永远不碰；</li>
-     *   <li>顶栏 / 右侧互动 / 标题 / 选集条 / 进度条这些同层浮层一次全收；</li>
-     *   <li>不越出页面根，页面外的背景图、底部标签栏不受影响。</li>
-     * </ul>
-     *
-     * @param enabled false 表示只做还原（返回 null）
-     */
-    private static IdentityHashMap<View, Boolean> collectOverlayLayers(View root, boolean enabled) {
-        if (!enabled) {
+    /** 找当前可见的第一个视频画面视图。 */
+    private static View findVideoSurface(View v) {
+        if (v == null || !v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) {
             return null;
         }
-        int id = videoBoxId(root);
-        if (id == 0) {
-            return null;
-        }
-        IdentityHashMap<View, Boolean> out = new IdentityHashMap<>();
-        collectLayersInner(root, id, out);
-        return out.isEmpty() ? null : out;
-    }
-
-    private static void collectLayersInner(View v, int id, IdentityHashMap<View, Boolean> out) {
-        if (v.getId() == id && v.getWidth() > 0 && v.getHeight() > 0) {
-            addSiblingsAlongPath(v, out);
+        String cn = v.getClass().getName();
+        if (v instanceof android.view.SurfaceView
+                || v instanceof android.view.TextureView
+                || cn.endsWith("SurfaceView")
+                || cn.endsWith("TextureView")) {
+            return v;
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
-                collectLayersInner(g.getChildAt(i), id, out);
-            }
-        }
-    }
-
-    /** 从视频容器往上走，把每一层「不是通往视频的那个孩子」的兄弟收进 out。 */
-    private static void addSiblingsAlongPath(View anchor, IdentityHashMap<View, Boolean> out) {
-        View pageRoot = pageRootOf(anchor);
-        View child = anchor;
-        for (int guard = 0; guard < 12; guard++) {
-            ViewParent p = child.getParent();
-            if (!(p instanceof ViewGroup)) {
-                return;
-            }
-            ViewGroup parent = (ViewGroup) p;
-            for (int i = 0; i < parent.getChildCount(); i++) {
-                View s = parent.getChildAt(i);
-                if (s != child) {
-                    out.put(s, Boolean.TRUE);
+                View r = findVideoSurface(g.getChildAt(i));
+                if (r != null) {
+                    return r;
                 }
             }
-            if (parent == pageRoot) {
-                return;
+        }
+        return null;
+    }
+
+    /* ---------------- 界面透明度：浮层根容器（7.4.7.32） ---------------- */
+
+    /**
+     * 7.4.7.32 把「视频以外的浮层」收进了独立容器：
+     * 首页是 {@code RelativeLayout(id=i3x)}，播放页是 {@code ConstraintLayout(id=i3y)}。
+     *
+     * <p>为什么整体压而不是逐条压：7.4 起标题行 / 右侧互动栏 / 「全屏观看」/ 底部观看条 /
+     * 备案号全部换成自绘的 {@code ShortSeriesScaleTextView}（不是 TextView，{@code text:}
+     * 规则匹配不到），也没有稳定 id，逐条补规则补不完。整体压一次就全覆盖。
+     *
+     * <p>安全兜底：如果该容器子树里含视频画面（SurfaceView/TextureView），就跳过它，
+     * 退回「按槽位各自乘系数」。
+     */
+    private static final String[] OVERLAY_ROOT_IDS = {"i3y", "i3x", "i5d"};
+
+    /**
+     * 收集当前页面上所有「浮层根」容器。
+     *
+     * <p>播放页是**两个平级容器**：`i3y` 装顶部栏/右侧互动栏/弹幕层，`i5d`
+     * 装底部剧名/热评/选集条。只压第一个的话，底部那一块就永远是亮的
+     * （实测用户反馈：「底部的选集和名称，透明度未改」）。
+     */
+    private static List<View> collectOverlayRoot(View root, boolean enabled) {
+        if (!enabled || root == null) {
+            return null;
+        }
+        perfTraversal();
+        List<View> out = new ArrayList<>();
+        for (String name : OVERLAY_ROOT_IDS) {
+            int id = resId(root, name);
+            if (id == 0) {
+                continue;
             }
-            child = parent;
+            List<View> found = new ArrayList<>();
+            findAllById(root, id, found);
+            for (View v : found) {
+                if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) {
+                    continue;
+                }
+                if (containsSurface(v)) {
+                    continue;      // 万一这个容器包着视频画面，就不能整体压
+                }
+                if (underAnyView(v, out)) {
+                    continue;      // 已经包含在别的大容器里，别重复
+                }
+                // 丢掉已经被后加入的容器包含的旧项
+                for (Iterator<View> it = out.iterator(); it.hasNext(); ) {
+                    if (underView(it.next(), v)) {
+                        it.remove();
+                    }
+                }
+                out.add(v);
+                logOverlayRoot(name, v);
+            }
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    private static void findAllById(View v, int id, List<View> out) {
+        if (v == null || out.size() >= 6) {
+            return;
+        }
+        // 这条路径每轮要为 3 个浮层根各走一遍全树，过去完全没计数，
+        // 导致 perf 里的 nodes 只有真实扫描量的一半左右。
+        perfNode();
+        if (v.getId() == id) {
+            out.add(v);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                findAllById(g.getChildAt(i), id, out);
+            }
         }
     }
 
-    /** 页面根 = ViewPager2 / RecyclerView 的直接子节点（再往上就是列表容器本身）。 */
-    private static View pageRootOf(View anchor) {
-        View cur = anchor;
-        for (int guard = 0; guard < 12; guard++) {
-            ViewParent p = cur.getParent();
-            if (!(p instanceof View)) {
-                return cur;
-            }
-            String cn = p.getClass().getName();
-            if (cn.contains("ViewPager") || cn.contains("RecyclerView")
-                    || cn.contains("ListView")) {
-                return cur;
-            }
-            cur = (View) p;
-        }
-        return cur;
-    }
-
-    /** 视图本身或它的任一祖先是否已经被整体降过透明（用于避免平方）。 */
-    private static boolean underAnyLayer(View v, IdentityHashMap<View, Boolean> layers) {
-        if (layers == null || layers.isEmpty()) {
-            return false;
-        }
-        if (layers.containsKey(v)) {
-            return true;
-        }
-        ViewParent p = v.getParent();
-        for (int guard = 0; guard < 12; guard++) {
-            if (!(p instanceof View)) {
-                return false;
-            }
-            if (layers.containsKey(p)) {
+    /** child 是否就是 parent 或它的后代。 */
+    private static boolean underView(View child, View parent) {
+        View cur = child;
+        for (int i = 0; i < 16 && cur != null; i++) {
+            if (cur == parent) {
                 return true;
             }
-            p = ((View) p).getParent();
+            ViewParent p = cur.getParent();
+            cur = (p instanceof View) ? (View) p : null;
         }
         return false;
     }
 
-    /**
-     * 按系数写入层的 alpha；系数 >= 1 或没有层时还原所有记录。
-     * 宿主自己改过 alpha 的层以新值为基准（见 {@link #LAYER_ALPHA}）。
-     */
-    private static void applyLayerAlpha(IdentityHashMap<View, Boolean> layers, float factor) {
-        if (layers == null || layers.isEmpty() || factor >= 1f) {
-            restoreLayerAlpha();
-            return;
-        }
-        // 已经不在当前页面的旧视图：还原本值，丢掉记录
-        Iterator<java.util.Map.Entry<View, float[]>> it = LAYER_ALPHA.entrySet().iterator();
-        while (it.hasNext()) {
-            java.util.Map.Entry<View, float[]> e = it.next();
-            View v = e.getKey();
-            if (v == null || !layers.containsKey(v)) {
-                if (v != null) {
-                    v.setAlpha(e.getValue()[0]);
-                }
-                it.remove();
+    private static boolean underAnyView(View child, List<View> parents) {
+        for (View p : parents) {
+            if (underView(child, p)) {
+                return true;
             }
         }
-        for (View v : layers.keySet()) {
-            if (v == null) {
-                continue;
-            }
-            float cur = v.getAlpha();
-            float[] rec = LAYER_ALPHA.get(v);
-            if (rec == null) {
-                rec = new float[]{cur, -1f};
-                LAYER_ALPHA.put(v, rec);
-            } else if (Math.abs(cur - rec[1]) > 0.002f) {
-                // 宿主自己改过（淡入淡出 / 动画）→ 以它为准重新取基准
-                rec[0] = cur;
-            }
-            float target = Math.max(0f, Math.min(1f, rec[0] * factor));
-            if (Math.abs(cur - target) > 0.002f) {
-                v.setAlpha(target);
-            }
-            rec[1] = target;
+        return false;
+    }
+
+    private static int resId(View root, String name) {
+        try {
+            return root.getResources().getIdentifier(name, "id",
+                    root.getContext().getPackageName());
+        } catch (Throwable t) {
+            return 0;
         }
     }
 
-    /** 把整体降过透明的层恢复成宿主原值。 */
-    private static void restoreLayerAlpha() {
-        if (LAYER_ALPHA.isEmpty()) {
+    private static View findFirstById(View v, int id) {
+        if (v == null) {
+            return null;
+        }
+        if (v.getId() == id && v.getWidth() > 0 && v.getHeight() > 0) {
+            return v;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View r = findFirstById(g.getChildAt(i), id);
+                if (r != null) {
+                    return r;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsSurface(View v) {
+        if (v == null) {
+            return false;
+        }
+        if (v instanceof android.view.SurfaceView || v instanceof android.view.TextureView
+                || v.getClass().getName().endsWith("SurfaceView")) {
+            return true;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                if (containsSurface(g.getChildAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void logOverlayRoot(String name, View v) {
+        long now = android.os.SystemClock.uptimeMillis();
+        // 逐个名字单独限流：多根时按「最后一个名字」判重会让三条日志每轮都刷一遍，
+        // 1.2 秒写一次文件纯属自己给自己找卡顿。
+        Long last = ROOT_LOGGED_AT.get(name);
+        if (last != null && now - last < 60000L) {
             return;
         }
-        for (java.util.Map.Entry<View, float[]> e : LAYER_ALPHA.entrySet()) {
+        ROOT_LOGGED_AT.put(name, now);
+        logFile("alpha: root id=" + name + " " + v.getWidth() + "x" + v.getHeight()
+                + " " + v.getClass().getSimpleName());
+    }
+
+    private static final java.util.HashMap<String, Long> ROOT_LOGGED_AT = new java.util.HashMap<>();
+
+    /** 浮层区「逐节点压暗」的记录：{宿主原值, 上次写入值}。 */
+    private static final WeakHashMap<View, float[]> TREE_ALPHA = new WeakHashMap<>();
+
+    /**
+     * 对浮层区子树里的「绘制节点」压暗，每层只压一次。
+     *
+     * <p>只处理叶子和带背景的容器：文字/图标这类控件的 alpha 宿主不会去动，
+     * 写一次就稳；而控制栏外层容器被宿主持续重置成 1.0，压它等于没压。
+     *
+     * <p>压到某一层就**不再往下走**：alpha 会向下继承，父子各乘一次会变成 0.29²，
+     * 底部剧名那一行实测只剩 8% 亮度，看起来跟消失了一样。
+     *
+     * <p>跳过规则：弹幕子树（有自己的透明度设置）、槽位已经管到的视图（避免平方）。
+     */
+    private static void applyTreeAlpha(View v, float factor,
+                                       java.util.Map<View, int[]> desired, int depth,
+                                       IdentityHashMap<View, Boolean> blocked) {
+        if (v == null || depth > 24) {
+            return;
+        }
+        if (v.getClass().getName().contains("Danmaku")) {
+            return;
+        }
+        /*
+         * 逐节点压暗的两条「不许压」规则，目的只有一个：**每条分支只乘一次**。
+         *
+         * 旧实现用的是 inDesired(v)（含祖先判定），它只在「当前节点或祖先命中」时
+         * 跳过，挡不住另一条路径把同一棵子树再乘一次 —— 实测出现了两档透明度：
+         *   顶栏/剧名/选集条 = 0.775（正确）
+         *   右侧互动栏/全屏观看/作者声明/进度条 = 0.6 = 0.775²（被乘了两次）
+         *
+         * 规则 1：自己就是槽位/清单的压暗目标 → 这一层由 applyOne 负责，子树靠
+         *        alpha 继承，到此为止。
+         * 规则 2：自己不是目标，但**子树里有目标** → 这一层绝对不能压，否则容器与
+         *        目标叠乘；继续往下走，让真正该压的叶子各自压一次。
+         */
+        int[] d = (desired == null) ? null : desired.get(v);
+        if (d != null && d[0] == 0 && d[1] < 100) {
+            /*
+             * 这一层已经由 applyOne 写过目标值，**只清记录、不要还原**。
+             *
+             * 若这里调 releaseTreeAlpha（把 alpha 还原成宿主原值），会覆盖掉刚写好的
+             * 槽位透明度 —— 旧记录里的目标值和当前值往往恰好相等（同一个 factor），
+             * 判定会通过，于是把 0.775 还原成 1.0，反而不透明了。
+             * 记录必须清掉，否则每帧校准会继续按旧 target 写，和单项透明度打架。
+             */
+            TREE_ALPHA.remove(v);
+            return;
+        }
+        boolean skipSelf = (blocked != null) && blocked.containsKey(v);
+        if (skipSelf) {
+            releaseTreeAlpha(v);
+        } else {
+            boolean leaf = !(v instanceof ViewGroup) || ((ViewGroup) v).getChildCount() == 0;
+            boolean painted = leaf || v.getBackground() != null;
+            if (painted && v.isShown() && v.getWidth() > 0 && v.getHeight() > 0) {
+                float cur = v.getAlpha();
+                float[] rec = TREE_ALPHA.get(v);
+                if (rec == null) {
+                    rec = new float[]{cur, -1f};
+                    TREE_ALPHA.put(v, rec);
+                } else if (Math.abs(cur - rec[1]) > 0.002f) {
+                    rec[0] = cur;      // 宿主自己动过 → 以它为准重新取基准
+                }
+                float target = Math.max(0f, Math.min(1f, rec[0] * factor));
+                if (Math.abs(cur - target) > 0.002f) {
+                    v.setAlpha(target);
+                }
+                rec[1] = target;
+                // 压完这一层就到此为止：alpha 会向下继承，再逐个子节点乘一次
+                // 就变成 0.29×0.29≈0.08，底部剧名/选集条会暗到几乎看不见。
+                if (v instanceof ViewGroup) {
+                    return;
+                }
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                applyTreeAlpha(g.getChildAt(i), factor, desired, depth + 1, blocked);
+            }
+        }
+    }
+
+    /**
+     * 把「曾经被逐节点压过、但现在不该由它承担」的视图还回宿主原值。
+     *
+     * <p>只在 alpha 仍然等于我们上次写的值时还原 —— 若宿主已经自己改成别的值
+     * （淡入淡出动画），以宿主为准，不去抢。
+     */
+    private static void releaseTreeAlpha(View v) {
+        float[] rec = TREE_ALPHA.remove(v);
+        if (rec != null && Math.abs(v.getAlpha() - rec[1]) <= 0.02f) {
+            v.setAlpha(rec[0]);
+        }
+    }
+
+    /**
+     * 收集「子树里含有压暗目标」的祖先集合。
+     *
+     * <p>逐节点压暗走到这些容器时必须跳过自身，否则容器与目标各乘一次 = 平方。
+     * 代价 O(K × 层级)，K 是命中视图数（实测 46 左右），可忽略。
+     */
+    private static IdentityHashMap<View, Boolean> collectDimAncestors(
+            java.util.Map<View, int[]> desired) {
+        if (desired == null || desired.isEmpty()) {
+            return null;
+        }
+        IdentityHashMap<View, Boolean> blocked = null;
+        for (java.util.Map.Entry<View, int[]> e : desired.entrySet()) {
+            int[] d = e.getValue();
+            if (d == null || d[0] != 0 || d[1] >= 100) {
+                continue;
+            }
+            ViewParent p = e.getKey().getParent();
+            for (int i = 0; i < 24 && p instanceof View; i++) {
+                if (blocked == null) {
+                    blocked = new IdentityHashMap<>();
+                }
+                blocked.put((View) p, Boolean.TRUE);
+                p = ((View) p).getParent();
+            }
+        }
+        return blocked;
+    }
+
+    /**
+     * 备案号自检：把树上所有含「备字」的文本节点报一次（几何 / 可见性 / 归属标记）。
+     *
+     * <p>为什么单独做：「隐藏备案号不生效」有两种完全不同的原因 ——
+     * ①命中了但被宿主改回 VISIBLE（我们能修）；
+     * ②画面上那行根本不是 TextView，是片源自带的画面内容（我们修不了）。
+     * 这两种在截图上看起来一样，只能靠这条日志区分：如果有节点且 `vis` 仍是 0、
+     * 或 `wehid=true` 但用户仍看得见，就是②，属于内容层，模块无能为力。
+     *
+     * <p>只在「备案号水印」开关打开时跑，10 秒最多一次。
+     */
+    private static long sLastWmAudit;
+
+    private static void auditWatermark(View root, Activity a) {
+        if (root == null || a == null || !Config.overlayHide(a, "feedrec")) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastWmAudit < 10000L) {
+            return;
+        }
+        sLastWmAudit = now;
+        List<View> found = new ArrayList<>();
+        collectWatermark(root, found, 0);
+        if (found.isEmpty()) {
+            logFile("wm@" + a.getClass().getSimpleName() + ": none (树里没有含「备字」的文本节点)");
+            return;
+        }
+        StringBuilder sb = new StringBuilder("wm@" + a.getClass().getSimpleName()
+                + ": n=" + found.size());
+        for (int i = 0, n = Math.min(3, found.size()); i < n; i++) {
+            View w = found.get(i);
+            int[] loc = new int[2];
+            try {
+                w.getLocationOnScreen(loc);
+            } catch (Throwable ignored) {
+            }
+            CharSequence t = ((TextView) w).getText();
+            String txt = t == null ? "" : t.toString();
+            if (txt.length() > 18) {
+                txt = txt.substring(0, 18) + "…";
+            }
+            sb.append(" | ").append(w.getClass().getSimpleName())
+                    .append(' ').append(w.getWidth()).append('x').append(w.getHeight())
+                    .append(" @").append(loc[0]).append(',').append(loc[1])
+                    .append(" vis=").append(w.getVisibility())
+                    .append(" a=").append(Math.round(w.getAlpha() * 100))
+                    .append(" wehid=").append(Boolean.TRUE.equals(w.getTag(TAG_WEHID)))
+                    .append(" \"").append(txt).append('"');
+        }
+        logFile(sb.toString());
+    }
+
+    private static void collectWatermark(View v, List<View> out, int depth) {
+        if (v == null || depth > 40 || out.size() >= 6) {
+            return;
+        }
+        if (v instanceof TextView) {
+            CharSequence t = ((TextView) v).getText();
+            if (t != null && t.toString().contains("备字")) {
+                out.add(v);
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                collectWatermark(g.getChildAt(i), out, depth + 1);
+            }
+        }
+    }
+
+    /** 上次透明度自检时刻。 */
+    private static volatile long sLastAlphaAudit;
+
+    /**
+     * 透明度自检：核对「槽位目标的实际合成透明度」是否等于它自己的目标值。
+     *
+     * <p>为什么需要它：这一整类问题（「这几个组件透明度不一样」）在任何一轮日志里
+     * 都看不出来 —— 模块写进去的每个值都"成功"了，错的是**叠加**：目标自己的 alpha
+     * 乘上某个祖先容器残留的 alpha，就变成 0.775²≈0.6。截图比对既不可靠也不可自动
+     * 验收，所以直接把合成值算出来落盘：`own × 所有祖先` 必须等于 `d[1]/100`。
+     *
+     * <p>每 10 秒最多一行；正常时 `bad=0`，异常时给出第一个越界目标的这三段拆分，
+     * 一眼看出是"自己写错"还是"被祖先乘了"。
+     */
+    private static void auditDimTargets(java.util.Map<View, int[]> desired, int global) {
+        if (desired == null || desired.isEmpty()) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastAlphaAudit < 10000L) {
+            return;
+        }
+        sLastAlphaAudit = now;
+        int checked = 0;
+        int bad = 0;
+        String firstBad = null;
+        for (java.util.Map.Entry<View, int[]> e : desired.entrySet()) {
+            int[] d = e.getValue();
+            if (d == null || d[0] != 0 || d[1] >= 100) {
+                continue;
+            }
+            View v = e.getKey();
+            checked++;
+            float want = d[1] / 100f;
+            float own = v.getAlpha();
+            float anc = 1f;
+            ViewParent p = v.getParent();
+            for (int i = 0; i < 32 && p instanceof View; i++) {
+                anc *= ((View) p).getAlpha();
+                p = ((View) p).getParent();
+            }
+            if (Math.abs(own * anc - want) > 0.03f) {
+                bad++;
+                if (firstBad == null) {
+                    firstBad = viewTag(v)
+                            + " want=" + Math.round(want * 100) + "%"
+                            + " real=" + Math.round(own * anc * 100) + "%"
+                            + " own=" + Math.round(own * 100) + "%"
+                            + " anc=" + Math.round(anc * 100) + "%";
+                }
+            }
+        }
+        logFile("alpha audit: global=" + global + " targets=" + checked + " bad=" + bad
+                + (firstBad == null ? "" : " | " + firstBad));
+    }
+
+    /**
+     * 轻量循环里的兜底重压。
+     *
+     * <p>宿主会在播放页里新显示 / 淡入一批控件（控制栏、右侧互动栏、选集条…），
+     * 它们挂载时往往是 GONE，全量那一轮扫不到；只靠 30 秒一次的全量兜底，
+     * 表现就是「刚进播放页时控件是亮的，过一会儿才变淡」。这里每 1.2 秒补压一次。
+     */
+    private static void refreshTreeAlpha(View decor) {
+        float factor = sManagedFactor;
+        if (decor == null || factor >= 1f) {
+            return;
+        }
+        List<View> roots = cachedOverlayRoots(decor);
+        if (roots == null || roots.isEmpty()) {
+            return;
+        }
+        IdentityHashMap<View, Boolean> blocked = collectDimAncestors(MANAGED);
+        for (View root : roots) {
+            applyTreeAlpha(root, factor, MANAGED, 0, blocked);
+        }
+    }
+
+    /**
+     * 浮层根缓存。
+     *
+     * <p><b>为什么必须缓存</b>：{@link #collectOverlayRoot} 要为 3 个根 id 各做一次
+     * 全树 {@code findAllById}（约 3,555 个节点）加 3 次 {@code getIdentifier}。
+     * 它原本每轮都被 {@link #refreshTreeAlpha} 调用一次 —— 也就是说所谓「O(K) 轻量路径」
+     * 其实每 1.2 秒还藏着 3 次全树扫描，实测 perf 里 nodes 的大头就是它。
+     * 浮层根在一次页面生命周期内是稳定的，缓存后在实例全部失效前直接复用。
+     */
+    private static java.lang.ref.WeakReference<View> sRootsDecor;
+    private static List<View> sRootsCache;
+
+    private static List<View> cachedOverlayRoots(View decor) {
+        View cachedDecor = sRootsDecor == null ? null : sRootsDecor.get();
+        if (cachedDecor == decor && allAttached(sRootsCache)) {
+            return sRootsCache;
+        }
+        List<View> roots = collectOverlayRoot(decor, true);
+        sRootsDecor = new java.lang.ref.WeakReference<>(decor);
+        sRootsCache = roots;
+        return roots;
+    }
+
+    private static void restoreTreeAlpha() {
+        // 先摘掉绘制前校准，否则它会把刚还原的值又压回去
+        for (java.util.Map.Entry<View, android.view.ViewTreeObserver> e : PREDRAW.entrySet()) {
+            android.view.ViewTreeObserver vt = e.getValue();
+            if (vt != null) {
+                try {
+                    vt.removeOnPreDrawListener(PREDRAW_LISTENER);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        PREDRAW.clear();
+        if (TREE_ALPHA.isEmpty()) {
+            return;
+        }
+        for (java.util.Map.Entry<View, float[]> e : TREE_ALPHA.entrySet()) {
             View v = e.getKey();
             if (v != null) {
                 v.setAlpha(e.getValue()[0]);
             }
         }
-        LAYER_ALPHA.clear();
+        TREE_ALPHA.clear();
+    }
+
+    /**
+     * 绘制前校准：让「压过的浮层」保持固定，不再靠 1.2s 循环去追。
+     *
+     * <p>宿主在页面返回 / 切集 / 控制栏淡入时会重写自己的 alpha（spring 动画逐帧写 0→1），
+     * 我们上一轮压好的值就被顶掉，等到下一轮循环才补回来 —— 用户看到的就是
+     * 「每次返回都要闪一下透明度」。把校准挂在 {@code OnPreDraw} 上，宿主改完、
+     * 这一帧真正画出来之前就被拉回目标值，肉眼看不到闪。
+     *
+     * <p>代价：每帧遍历一遍受管视图（实测一两百个），只读 alpha 并与上次写入值比较，
+     * 稳态下不产生任何 setAlpha。
+     */
+    private static void ensurePreDrawAlpha(View decor, boolean on) {
+        if (decor == null) {
+            return;
+        }
+        android.view.ViewTreeObserver vt;
+        try {
+            vt = decor.getViewTreeObserver();
+        } catch (Throwable t) {
+            return;
+        }
+        if (!vt.isAlive()) {
+            return;
+        }
+        if (on) {
+            if (PREDRAW.get(decor) == vt) {
+                return;      // 同一个观察者已经挂过，别重复挂
+            }
+            PREDRAW.put(decor, vt);
+            vt.addOnPreDrawListener(PREDRAW_LISTENER);
+        } else {
+            android.view.ViewTreeObserver old = PREDRAW.remove(decor);
+            if (old != null) {
+                try {
+                    old.removeOnPreDrawListener(PREDRAW_LISTENER);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** 已挂 OnPreDrawListener 的 DecorView → 当初挂上去的那个观察者实例。 */
+    private static final WeakHashMap<View, android.view.ViewTreeObserver> PREDRAW = new WeakHashMap<>();
+
+    private static final android.view.ViewTreeObserver.OnPreDrawListener PREDRAW_LISTENER =
+            new android.view.ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    enforceTreeAlpha();
+                    return true;
+                }
+            };
+
+    /** 把受管视图的 alpha 拉回目标值；宿主自己动过的以它为准重新取基准。 */
+    private static void enforceTreeAlpha() {
+        float factor = sManagedFactor;
+        try {
+            if (factor < 1f) {
+                for (java.util.Map.Entry<View, float[]> e : TREE_ALPHA.entrySet()) {
+                    View v = e.getKey();
+                    if (v == null || !v.isAttachedToWindow()) {
+                        continue;
+                    }
+                    float[] rec = e.getValue();
+                    float cur = v.getAlpha();
+                    if (Math.abs(cur - rec[1]) > 0.002f) {
+                        rec[0] = cur;      // 宿主自己改过（淡入/淡出）→ 以它为准
+                    }
+                    float target = rec[0] * factor;
+                    if (target > 1f) {
+                        target = 1f;
+                    }
+                    if (Math.abs(cur - target) > 0.002f) {
+                        v.setAlpha(target);
+                    }
+                    rec[1] = target;
+                }
+            }
+            /*
+             * 槽位 / 清单视图的目标值是绝对值（已经乘过全局系数）。
+             * 只在「比目标更亮」时拉回：宿主把它淡出（alpha 更低）时不去抢，
+             * 否则会和清屏、控制栏自动隐藏打架。
+             *
+             * 顶部信息栏就是典型 —— 从评论面板返回时宿主重新把它淡入成 1.0，
+             * 只靠 1.2s 循环去追，肉眼能看到约 0.7 秒的亮闪。
+             */
+            for (java.util.Map.Entry<View, int[]> e : MANAGED.entrySet()) {
+                View v = e.getKey();
+                int[] d = e.getValue();
+                if (v == null || d == null || d[0] != 0 || !v.isAttachedToWindow()) {
+                    continue;
+                }
+                float target = Math.max(0, Math.min(100, d[1])) / 100f;
+                if (v.getAlpha() > target + 0.002f) {
+                    v.setAlpha(target);
+                }
+            }
+            /*
+             * 隐藏项同样要每帧校准。
+             *
+             * <p>透明度有 {@link #enforceTreeAlpha} 兜着，可见性此前**没有**：
+             * `applyOne` 只在每轮应用时写一次 INVISIBLE，宿主随后在自己的布局/动画里
+             * 把它改回 VISIBLE，就要等到下一轮（最长 1.2 秒）才补回来 —— 表现就是
+             * 「备案号明明勾了隐藏，却一直看得见」（宿主淡入这类水印是常态）。
+             *
+             * <p>只对**我们确实改过**的视图生效（{@code TAG_WEHID}），宿主自己
+             * 显隐的控件一律不碰；暂停还原分支会清空 MANAGED，所以不会和
+             * 「暂停时显示控制栏」打架。
+             */
+            for (java.util.Map.Entry<View, int[]> e : MANAGED.entrySet()) {
+                View v = e.getKey();
+                int[] d = e.getValue();
+                if (v == null || d == null || d[0] != 1 || !v.isAttachedToWindow()) {
+                    continue;
+                }
+                if (!Boolean.TRUE.equals(v.getTag(TAG_WEHID))) {
+                    continue;   // 不是我们藏的，不动
+                }
+                if (v.getVisibility() == View.VISIBLE) {
+                    boolean gone = d.length > 2 && d[2] == 1;
+                    v.setVisibility(gone ? View.GONE : View.INVISIBLE);
+                    sPerfVisEnforced++;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+
+
+    /** 还原「浮层区逐节点压暗」写过的 alpha。 */
+    private static void restoreLayerAlpha() {
+        restoreTreeAlpha();
     }
 
     /* ---------------- 暂停时还原组件显示 ---------------- */
@@ -1974,7 +3194,31 @@ public final class UiController {
 
     /** 有视频浮层的页面：首页信息流 + 二级播放页。 */
     private static boolean hasVideoOverlay(Activity a) {
-        return isPlayPage(a) || a.getClass().getName().endsWith("MainFragmentActivity");
+        String cn = a.getClass().getName();
+        return isPlayPage(a)
+                || cn.endsWith("MainFragmentActivity")
+                || cn.endsWith("ShortSeriesLandActivity");
+    }
+
+    /**
+     * 当前画面上是否真有视频在显示。
+     *
+     * <p>只按 Activity 类名判断不够：搜索页 / 我的页 / 空态关注页同样会走
+     * 双击计数，之前的表现就是「没有视频也能双击开评论区」。这里再验一次
+     * 真实画面（7.4.7 起不再依赖 id=i62，直接找 SurfaceView/TextureView）。
+     */
+    private static boolean hasVideoOnScreen(Activity a) {
+        try {
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            return decor != null && findVideoSurface(decor) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 双击/三击开评论区是否适用于当前页面：有视频、且在屏上。 */
+    private static boolean commentGestureEnabled(Activity a) {
+        return Config.doubleTapComment(a) && hasVideoOverlay(a) && hasVideoOnScreen(a);
     }
 
     /**
@@ -1986,6 +3230,10 @@ public final class UiController {
      * 返回还原的视图数量，仅用于日志。
      */
     private static int restoreAlphaOnly(View v) {
+        if (v == null) {
+            return 0;
+        }
+        perfNode();
         int n = 0;
         Object tag = v.getTag(TAG_ORIG);
         if (tag instanceof float[]) {
@@ -2040,6 +3288,10 @@ public final class UiController {
     }
 
     private static void restoreListNotIn(View v, IdentityHashMap<View, int[]> desired) {
+        if (v == null) {
+            return;
+        }
+        perfNode();
         if (Boolean.TRUE.equals(v.getTag(TAG_LIST)) && !desired.containsKey(v)) {
             Object o = v.getTag(TAG_ORIG);
             if (o instanceof float[]) {
@@ -2063,6 +3315,10 @@ public final class UiController {
      * 清屏（清屏省心）模式下调用方会跳过本方法。
      */
     private static void showHiddenForPause(View v) {
+        if (v == null) {
+            return;
+        }
+        perfNode();
         // 自定义清单是用户明确要藏的：暂停也不显示（槽位仍然照旧还原）
         if (Boolean.TRUE.equals(v.getTag(TAG_LIST))) {
             return;
@@ -2117,6 +3373,7 @@ public final class UiController {
     private static final int M_BAR = 3;      // 文案 → 满宽可点击祖先
     private static final int M_ID = 4;       // 资源 id 名
     private static final int M_PKG = 5;      // 类名包含（包名片段，抗末段混淆改名）
+    private static final int M_LIVE = 6;     // 文案 → 上溯到 RecyclerView 的直接子节点（整张卡片）
 
     /** 一个槽位（或一条自定义清单项）的统计，用于 MISS 日志。 */
     private static final class TaskGroup {
@@ -2139,6 +3396,16 @@ public final class UiController {
         final int eff;
         /** 自定义清单项隐藏用 GONE（不占位）；槽位/浮层用 INVISIBLE 保留占位。 */
         final boolean gone;
+        /** 原始规则串，仅用于 HIT 日志标明「是哪条锚点生效」——换版本排障时最关键的信息。 */
+        String rule;
+        /**
+         * id 规则的整数化结果（与 keys 一一对应）。
+         *
+         * <p>非 null 表示全部 key 都解析成功，匹配时只需 {@code v.getId()} 整型比较，
+         * 不必再对每个节点调 {@code Resources.getResourceName()} —— 那是一次资源表查询
+         * 加一次字符串分配，是单次扫描 7.5ms 的主要来源。
+         */
+        int[] idInts;
 
         Task(int kind, String[] keys, TaskGroup group, boolean hide, int eff, boolean gone) {
             this.kind = kind;
@@ -2196,6 +3463,9 @@ public final class UiController {
         if (rule.startsWith("bar:")) {
             return new Task(M_BAR, splitKeys(rule.substring(4)), g, hide, eff, gone);
         }
+        if (rule.startsWith("liveroot:")) {
+            return new Task(M_LIVE, splitKeys(rule.substring(9)), g, hide, eff, gone);
+        }
         if (rule.startsWith("id:")) {
             String s = rule.substring(3).trim();
             return s.isEmpty() ? null : new Task(M_ID, new String[]{s}, g, hide, eff, gone);
@@ -2214,6 +3484,7 @@ public final class UiController {
                                 boolean hide, int eff, boolean gone) {
         Task t = parseTask(rule, g, hide, eff, gone);
         if (t != null) {
+            t.rule = rule;
             tasks.add(t);
         }
     }
@@ -2224,8 +3495,8 @@ public final class UiController {
         }
         List<String> ks = new ArrayList<>();
         for (String k : expr.split("\\|")) {
-            k = k.trim();
-            if (!k.isEmpty()) {
+            k = stripInvisible(k.trim());
+            if (k != null && !k.isEmpty()) {
                 ks.add(k);
             }
         }
@@ -2256,14 +3527,71 @@ public final class UiController {
             if (t.kind == M_CLS || t.kind == M_PCLS || t.kind == M_PKG) {
                 needClass = true;
             } else if (t.kind == M_ID) {
-                needId = true;
+                // 能整数化的就不必再取资源名；只有解析失败的 key 才退回字符串比对
+                if (!resolveIdTask(t)) {
+                    needId = true;
+                }
             } else {
                 needText = true;   // M_TEXT / M_BAR 都靠文案判定
             }
         }
         IdentityHashMap<View, Boolean> seen =
                 (out == null) ? null : new IdentityHashMap<View, Boolean>();
+        perfTraversal();
         walkMatch(root, tasks, size, desired, out, seen, a, needClass, needText, needId);
+    }
+
+    /** id 规则名 → 资源 id 的进程级缓存；每页只解析一次。 */
+    private static final java.util.HashMap<String, Integer> ID_CACHE = new java.util.HashMap<>();
+
+    /**
+     * 一次性对拍开关：每个页面类型**第一次**全量匹配时，同时走一遍旧的字符串匹配，
+     * 与整数化结果对比并记录不一致。之后自动关闭，稳态零额外开销。
+     *
+     * <p>为什么要有：整数化把「按资源名后缀比对」换成了「按 id 整型相等」，
+     * 语义上等价，但等价性必须有证据 —— 换宿主版本后 id 若被复用（7.4.7.32 的
+     * {@code i62} 就被复用成了设置行标题），对拍日志会第一时间指出来。
+     */
+    private static volatile boolean sIdCrosscheck;
+    private static final java.util.HashSet<String> ID_CHECKED = new java.util.HashSet<>();
+
+    /**
+     * 把一条 id 规则解析成整型 id，成功返回 true。
+     *
+     * <p>只做一次 {@code getIdentifier}（按名字查资源表，公认的慢调用），之后每条规则
+     * 在每次扫描里都退化成 {@code int == int}。任何一个 key 解析不出来，整条规则退回
+     * 字符串匹配 —— 宁可慢一点，也不能把没解析出来的规则当成"不匹配"而漏藏。
+     */
+    private static boolean resolveIdTask(Task t) {
+        if (t.idInts != null) {
+            return true;
+        }
+        Context c = sAppCtx;
+        if (c == null) {
+            return false;
+        }
+        int[] ints = new int[t.keys.length];
+        for (int i = 0; i < t.keys.length; i++) {
+            String k = t.keys[i];
+            Integer cached = ID_CACHE.get(k);
+            int id;
+            if (cached != null) {
+                id = cached;
+            } else {
+                try {
+                    id = c.getResources().getIdentifier(k, "id", c.getPackageName());
+                } catch (Throwable th) {
+                    id = 0;
+                }
+                ID_CACHE.put(k, id);
+            }
+            if (id == 0) {
+                return false;
+            }
+            ints[i] = id;
+        }
+        t.idInts = ints;
+        return true;
     }
 
     /** 单规则版本：只收集命中视图（供 openComment / 空闲隐藏等零散调用）。 */
@@ -2281,18 +3609,21 @@ public final class UiController {
                                   IdentityHashMap<View, int[]> desired, List<View> out,
                                   IdentityHashMap<View, Boolean> seen, Activity a,
                                   boolean needClass, boolean needText, boolean needId) {
+        if (v == null) {
+            return;
+        }
+        perfNode();
         String cn = needClass ? v.getClass().getName() : null;
         CharSequence text = null;
         if (needText && v instanceof TextView) {
             text = ((TextView) v).getText();
         }
+        // getId() 只是字段读取；只有确实还有「没解析出来」的 id 规则时才去查资源名
+        int vid = v.getId();
         String idName = null;
-        if (needId) {
+        if (needId && vid != View.NO_ID) {
             try {
-                int id = v.getId();
-                if (id != View.NO_ID) {
-                    idName = v.getResources().getResourceName(id);
-                }
+                idName = v.getResources().getResourceName(vid);
             } catch (Throwable ignored) {
             }
         }
@@ -2300,6 +3631,28 @@ public final class UiController {
         for (int i = 0, n = tasks.size(); i < n; i++) {
             Task t = tasks.get(i);
             View target = null;
+            if (sIdCrosscheck && t.kind == M_ID && t.idInts != null && vid != View.NO_ID) {
+                // 一次性对拍：整数路径与字符串路径必须给出同一个结论
+                String nm = null;
+                try {
+                    nm = v.getResources().getResourceName(vid);
+                } catch (Throwable ignored) {
+                }
+                if (nm != null) {
+                    boolean byStr = idMatches(nm, t.keys);
+                    boolean byInt = false;
+                    for (int k = 0; k < t.idInts.length; k++) {
+                        if (t.idInts[k] == vid) {
+                            byInt = true;
+                            break;
+                        }
+                    }
+                    if (byStr != byInt) {
+                        logFile("id xcheck MISMATCH rule=" + t.rule + " str=" + byStr
+                                + " int=" + byInt + " name=" + nm);
+                    }
+                }
+            }
             if (t.kind == M_CLS) {
                 if (cn != null && endsWithAny(cn, t.keys)) {
                     target = v;
@@ -2321,8 +3674,23 @@ public final class UiController {
                 if (text != null && containsAny(text, t.keys)) {
                     target = barOf(v, size[0]);
                 }
+            } else if (t.kind == M_LIVE) {
+                if (text != null && containsAny(text, t.keys)) {
+                    target = liveCardRoot(v, size[0]);
+                }
             } else {   // M_ID
-                if (idName != null && idMatches(idName, t.keys)) {
+                if (t.idInts != null) {
+                    // 整数化路径：O(1) 比较，零分配、零资源表查询
+                    if (vid != View.NO_ID) {
+                        int[] ints = t.idInts;
+                        for (int k = 0, kn = ints.length; k < kn; k++) {
+                            if (ints[k] == vid) {
+                                target = v;
+                                break;
+                            }
+                        }
+                    }
+                } else if (idName != null && idMatches(idName, t.keys)) {
                     target = v;
                 }
             }
@@ -2331,8 +3699,9 @@ public final class UiController {
             }
             if (desired != null) {
                 t.group.hits++;
-                hit(t.group.hitLabel, target, a);
-                desired.put(target, new int[]{t.hide ? 1 : 0, t.eff, t.gone ? 1 : 0});
+                hit(t.group.hitLabel, t.rule, target, a);
+                int live = "[slot]live".equals(t.group.hitLabel) ? 1 : 0;
+                desired.put(target, new int[]{t.hide ? 1 : 0, t.eff, t.gone ? 1 : 0, live});
             } else if (out != null) {
                 addOne(target, out, seen);
             }
@@ -2360,13 +3729,49 @@ public final class UiController {
         if (keys.length == 0) {
             return false;
         }
-        String str = s.toString();
-        for (String k : keys) {
-            if (str.contains(k)) {
+        // String 直接复用，避免给每个文本节点都做一次 toString() 分配（热路径）。
+        String str = (s instanceof String) ? (String) s : s.toString();
+        for (int i = 0; i < keys.length; i++) {
+            if (str.contains(keys[i])) {
+                return true;
+            }
+        }
+        /*
+         * 宿主常把图标占位符 U+FFFC 拼进文案里 —— 实测备案号那行就是
+         * 「￼（番茄）微短剧备字（2026）第N号」，第 0 个字符是不可见占位符。
+         * 规则里带不带它、视图里带不带它，都可能让 contains 落空（面板点选出来的
+         * 规则就带上了它，于是在别的页面上永远匹配不到）。
+         * 只有首轮没命中时才付这次清洗成本，稳态零开销。
+         */
+        if (str.indexOf('\uFFFC') < 0) {
+            return false;
+        }
+        String clean = stripInvisible(str);
+        for (int i = 0; i < keys.length; i++) {
+            if (clean.contains(keys[i])) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** 去掉图标占位符与零宽字符，让「面板点选出来的规则」在任何页面都能复用。 */
+    private static String stripInvisible(String s) {
+        if (s == null) {
+            return null;
+        }
+        if (s.indexOf('\uFFFC') < 0 && s.indexOf('\uFEFF') < 0 && s.indexOf('\u200B') < 0) {
+            return s;
+        }
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            if (c == '\uFFFC' || c == '\uFEFF' || c == '\u200B') {
+                continue;
+            }
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     private static boolean idMatches(String rn, String[] keys) {
@@ -2389,6 +3794,278 @@ public final class UiController {
             v = (p instanceof View) ? (View) p : null;
         }
         return tv;
+    }
+
+    /**
+     * 直播卡片：从「直播中 / 点击进入直播间」文案上溯到 RecyclerView 的直接子节点。
+     *
+     * <p>直播卡整张就是 feed 的一个 item，内部没有稳定类名；只藏文案节点会留下
+     * 一张空卡片和仍在播放的直播画面。这里返回到 item 根，交给 applyOne 用 GONE
+     * 整张收起（GONE 会让 RecyclerView 把这一项按 0 高度重排）。
+     * 找不到 RecyclerView 边界时退回 {@link #barOf}（满宽可点击祖先）。
+     */
+    private static View liveCardRoot(View tv, int screenW) {        View v = tv;
+        for (int i = 0; i < 16 && v != null; i++) {
+            ViewParent p = v.getParent();
+            if (p instanceof ViewGroup) {
+                String cn = p.getClass().getName();
+                if (cn.endsWith("RecyclerView") || cn.endsWith("ViewPager")) {
+                    return v;
+                }
+            }
+            if (v.isClickable() && screenW > 0 && v.getWidth() >= screenW * 0.9f) {
+                return v;
+            }
+            v = (p instanceof View) ? (View) p : null;
+        }
+        return barOf(tv, screenW);
+    }
+
+    /**
+     * 直播卡「从数据源删除」的节流记录。
+     *
+     * <p>宿主信息流适配器是 {@code com.dragon.read.recyler.RecyclerClient}
+     * （7.4 实测），它自带 {@code remove(int)}，内部就是
+     * {@code dataList.remove(pos) + notifyItemRemoved(pos)}。
+     * 只把卡片视图 GONE 会在自动翻页/滑动时留下一张零高度的空页（用户看到的
+     * 就是「黑屏」），把数据项删掉才是真正跳过这一页。
+     */
+    private static final WeakHashMap<View, Long> LIVE_REMOVE_AT = new WeakHashMap<>();
+
+    private static void scheduleLiveItemRemoval(View card) {
+        ViewParent p = card.getParent();
+        if (!(p instanceof ViewGroup)) {
+            return;
+        }
+        ViewGroup rv = (ViewGroup) p;
+        if (!rv.getClass().getName().endsWith("RecyclerView")) {
+            return;   // 不在信息流列表里：保持原有隐藏逻辑
+        }
+        long now = SystemClock.uptimeMillis();
+        Long last = LIVE_REMOVE_AT.get(card);
+        if (last != null && now - last < 1000L) {
+            return;
+        }
+        LIVE_REMOVE_AT.put(card, now);
+        UI.post(() -> doRemoveLiveItem(rv, card, 0));
+    }
+
+    /**
+     * 直播页「整页跳过」。
+     *
+     * <p>首页竖滑信息流是 ViewPager2，每个视频是一整页 Fragment —— 把卡片视图
+     * 藏了以后这一页仍然存在，翻到它时就是一张空白页（用户说的「黑屏」）。
+     * 这里记住直播页的页根和所属 pager：一旦它成为当前页，就按用户翻页方向
+     * 跳到相邻的正常页（向前翻就跳下一条，向后翻就跳上一条），
+     * 页面本身永远不会停住。
+     */
+    private static final WeakHashMap<View, Object> LIVE_PAGES = new WeakHashMap<>();
+    /** 每个 pager 最近停留的正常页：用来判断用户是向前还是向后翻。 */
+    private static final WeakHashMap<Object, Integer> LAST_STABLE_PAGE = new WeakHashMap<>();
+    private static boolean sLiveSkipLoop;
+    private static long sLastSkipLogAt;
+
+    /** 从直播卡片向上找到 ViewPager2 的「整页根」，登记后启动跳过轮询。 */
+    private static void trackLivePage(View card) {
+        View v = card;
+        View pageRoot = null;
+        for (int i = 0; i < 40 && v != null; i++) {
+            ViewParent p = v.getParent();
+            if (!(p instanceof View)) {
+                return;
+            }
+            View pv = (View) p;
+            String cn = pv.getClass().getName();
+            if ("androidx.viewpager2.widget.ViewPager2".equals(cn)) {
+                if (pageRoot != null) {
+                    LIVE_PAGES.put(pageRoot, pv);
+                    startLiveSkipLoop();
+                }
+                return;
+            }
+            if (cn.startsWith("androidx.viewpager2.widget.ViewPager2$")) {
+                pageRoot = v;   // v 是 pager 内部 RecyclerView 的直接子节点（整页）
+            }
+            v = pv;
+        }
+    }
+
+    private static void startLiveSkipLoop() {
+        if (sLiveSkipLoop) {
+            return;
+        }
+        sLiveSkipLoop = true;
+        UI.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                boolean more;
+                try {
+                    more = skipLivePagesOnce();
+                } catch (Throwable t) {
+                    more = false;
+                }
+                if (more) {
+                    UI.postDelayed(this, 260L);
+                } else {
+                    sLiveSkipLoop = false;
+                }
+            }
+        }, 260L);
+    }
+
+    private static boolean skipLivePagesOnce() {
+        boolean alive = false;
+        java.util.Iterator<java.util.Map.Entry<View, Object>> it = LIVE_PAGES.entrySet().iterator();
+        while (it.hasNext()) {
+            java.util.Map.Entry<View, Object> e = it.next();
+            View page = e.getKey();
+            Object pager = e.getValue();
+            if (page == null || pager == null || !page.isAttachedToWindow()) {
+                it.remove();
+                continue;
+            }
+            alive = true;
+            try {
+                ViewParent rvp = page.getParent();
+                if (!(rvp instanceof View)) {
+                    continue;
+                }
+                View rv = (View) rvp;
+                Object posObj = rv.getClass()
+                        .getMethod("getChildAdapterPosition", View.class).invoke(rv, page);
+                int pos = posObj instanceof Integer ? (Integer) posObj : -1;
+                Object curObj = pager.getClass().getMethod("getCurrentItem").invoke(pager);
+                int cur = curObj instanceof Integer ? (Integer) curObj : -1;
+                if (pos < 0 || cur < 0) {
+                    continue;
+                }
+                if (pos != cur) {
+                    LAST_STABLE_PAGE.put(pager, cur);   // 当前停的是正常页，记下方向
+                    continue;
+                }
+                /*
+                 * 当前停的就是直播页：按来向跳开。
+                 * last > cur 说明用户是从后面往前翻，继续往前跳；
+                 * 否则（含首次进入）往后跳。
+                 */
+                Integer last = LAST_STABLE_PAGE.get(pager);
+                int target = (last != null && last.intValue() > cur) ? cur - 1 : cur + 1;
+                Object ad = call0(pager, "getAdapter");
+                Object cnt = ad == null ? null : call0(ad, "getItemCount");
+                int count = cnt instanceof Integer ? (Integer) cnt : -1;
+                if (count > 0 && (target < 0 || target >= count)) {
+                    target = (target == cur + 1) ? cur - 1 : cur + 1;
+                }
+                if (target < 0 || (count > 0 && target >= count)) {
+                    continue;
+                }
+                long now = SystemClock.uptimeMillis();
+                if (now - sLastSkipLogAt > 1000L) {
+                    sLastSkipLogAt = now;
+                    logFile("live: skip page " + cur + " -> " + target);
+                }
+                pager.getClass().getMethod("setCurrentItem", int.class, boolean.class)
+                        .invoke(pager, target, true);
+            } catch (Throwable ignored) {
+            }
+        }
+        return alive;
+    }
+
+    /**
+     * 真正把直播卡从适配器数据里删掉。
+     *
+     * <p>三道保险，防止误删普通视频：
+     * <ol>
+     *   <li>视图仍挂在窗口上；</li>
+     *   <li>卡片里仍能找到「直播中 / 点击进入直播间」文案（防视图被复用）；</li>
+     *   <li>RecyclerView 不在布局/滚动中（否则 notifyItemRemoved 会抛异常）。</li>
+     * </ol>
+     */
+    private static void doRemoveLiveItem(ViewGroup rv, View card, int tries) {
+        try {
+            if (!card.isAttachedToWindow()) {
+                return;
+            }
+            Object ad = call0(rv, "getAdapter");
+            if (ad == null) {
+                return;
+            }
+            if (!isRecyclerClient(ad)) {
+                logFile("live: adapter " + ad.getClass().getName() + " has no remove()");
+                return;
+            }
+            if (Boolean.TRUE.equals(call0(rv, "isComputingLayout")) && tries < 8) {
+                UI.postDelayed(() -> doRemoveLiveItem(rv, card, tries + 1), 150L);
+                return;
+            }
+            if (!liveTextStillThere(card)) {
+                return;
+            }
+            int pos = -1;
+            Object p = rv.getClass().getMethod("getChildAdapterPosition", View.class)
+                    .invoke(rv, card);
+            if (p instanceof Integer) {
+                pos = (Integer) p;
+            }
+            if (pos < 0) {
+                return;
+            }
+            ad.getClass().getMethod("remove", int.class).invoke(ad, pos);
+            card.setTag(TAG_WEHID, null);
+            card.setTag(TAG_LIST, null);
+            card.setTag(TAG_ORIG, null);
+            MANAGED.remove(card);
+            logFile("live: removed feed item pos=" + pos);
+        } catch (Throwable t) {
+            if (tries < 3) {
+                UI.postDelayed(() -> doRemoveLiveItem(rv, card, tries + 1), 250L);
+            } else {
+                logFile("live: remove failed " + t);
+            }
+        }
+    }
+
+    /** 卡片里是否仍有直播文案：防止视图被复用后误删正常视频。 */
+    private static boolean liveTextStillThere(View v) {
+        if (v instanceof TextView) {
+            CharSequence t = ((TextView) v).getText();
+            if (t != null) {
+                String s = t.toString();
+                if (s.contains("直播中") || s.contains("点击进入直播间")) {
+                    return true;
+                }
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0, n = g.getChildCount(); i < n; i++) {
+                if (liveTextStillThere(g.getChildAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 适配器是否（直接或间接）继承自宿主的 RecyclerClient。 */
+    private static boolean isRecyclerClient(Object ad) {
+        Class<?> c = ad.getClass();
+        while (c != null && c != Object.class) {
+            if ("com.dragon.read.recyler.RecyclerClient".equals(c.getName())) {
+                return true;
+            }
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
+    private static Object call0(Object o, String name) {
+        try {
+            return o.getClass().getMethod(name).invoke(o);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private static void addOne(View v, List<View> out, IdentityHashMap<View, Boolean> seen) {
@@ -2466,6 +4143,7 @@ public final class UiController {
 
     private static List<View> collectByClassSuffix(View root, String suffix) {
         List<View> out = new ArrayList<>();
+        perfTraversal();
         collectByClassSuffix(root, suffix, out);
         return out;
     }
@@ -2474,6 +4152,7 @@ public final class UiController {
         if (root == null) {
             return;
         }
+        perfNode();
         if (root.getClass().getName().endsWith(suffix)) {
             out.add(root);
         }
@@ -2819,19 +4498,63 @@ public final class UiController {
         if (!isHost(a)) {
             return false;
         }
-        // 清屏空闲检测：任何按下/移动都刷新计时，按下时立刻恢复空闲隐藏的控件
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            SheetEntry.noteUserInteraction();   // 只有触摸后才可能新开设置弹层
+        }
+        // 清屏空闲检测：任何按下/移动都刷新计时，按下时立刻恢复空闲隐藏的控件。
+        // 双指手势进行中不恢复，否则刚放大清屏就被同一串 MOVE 撤销。
         int idleAct = ev.getActionMasked();
-        if (idleAct == MotionEvent.ACTION_DOWN || idleAct == MotionEvent.ACTION_MOVE) {
+        if (!PINCHES.containsKey(a)
+                && (idleAct == MotionEvent.ACTION_DOWN || idleAct == MotionEvent.ACTION_MOVE)) {
             LAST_TOUCH.put(a, SystemClock.uptimeMillis());
-            restoreIdleHidden(a);
-            // 同步解锁：用户碰了屏幕就说明他要控制权，清屏锁不能跨过这次触摸，
-            // 否则下一轮 cs 仍为 false 时会把已恢复的组件又藏回去。
-            IDLE_CS_LOCK.remove(a);
+            /*
+             * 双指清屏是「持久意图」：切集时的滑动也会先来一个 DOWN，
+             * 不能像普通触摸那样立刻恢复，否则一滑到下一集就回到初始状态。
+             * 强制清屏下改为「轻点恢复」（见下面的 ACTION_UP），滑动不恢复。
+             */
+            if (!Boolean.TRUE.equals(FORCED_CS.get(a))) {
+                restoreIdleHidden(a);
+                // 同步解锁：用户碰了屏幕就说明他要控制权，清屏锁不能跨过这次触摸，
+                // 否则下一轮 cs 仍为 false 时会把已恢复的组件又藏回去。
+                IDLE_CS_LOCK.remove(a);
+            }
+        }
+        if (idleAct == MotionEvent.ACTION_DOWN && Boolean.TRUE.equals(FORCED_CS.get(a))) {
+            Tap t = TAPS.get(a);
+            if (t == null) {
+                t = new Tap();
+                TAPS.put(a, t);
+            }
+            t.downTime = SystemClock.uptimeMillis();
+            t.downX = ev.getX();
+            t.downY = ev.getY();
+        }
+        if (idleAct == MotionEvent.ACTION_UP && Boolean.TRUE.equals(FORCED_CS.get(a))) {
+            Tap t = TAPS.get(a);
+            if (t != null && t.downTime > 0) {
+                long dt = SystemClock.uptimeMillis() - t.downTime;
+                float dx = ev.getX() - t.downX;
+                float dy = ev.getY() - t.downY;
+                float slop = dp(a, 8);
+                // 只有「短按且几乎没位移」才算轻点；切集滑动不会恢复
+                if (dt <= 350 && dx * dx + dy * dy <= slop * slop) {
+                    exitForcedClear(a);
+                }
+            }
         }
         // 悬浮球点选中：手势全归遮罩，这里既不吞事件也不参与连击/长按判定
         // （穿透模式下遮罩不吃触摸，模块手势照常，用 isCapturing 而不是 isOpen）
         if (PickerOverlay.isCapturing()) {
             return false;
+        }
+        // 播放页双指放大=清屏、缩小=恢复。识别到双指后整段手势由模块消费，
+        // 避免同一次捏合又被宿主当成双击/单击处理。
+        // 注意：手势一旦开始（PINCHES 有状态），后续 MOVE 不再重新判断页面 ——
+        // 否则宿主收到 CANCEL 后如果临时收起视频/控件，页面判据会翻假，捏合就断了。
+        boolean pinching = PINCHES.containsKey(a);
+        if (Config.pinchClear(a) && (pinching || isPinchPage(a)) && handlePinch(a, ev)) {
+            LAST_TOUCH.put(a, SystemClock.uptimeMillis());
+            return true;
         }
         if (Boolean.TRUE.equals(CONSUME.get(a))) {
             if (Boolean.TRUE.equals(SWALLOW.get(a))) {
@@ -2848,9 +4571,146 @@ public final class UiController {
         if (!Config.entryEnabled(a)) {
             return false;
         }
-        countTaps(a, ev);
+        int tapAct = ev.getActionMasked();
+        if (tapAct == MotionEvent.ACTION_DOWN || tapAct == MotionEvent.ACTION_UP
+                || tapAct == MotionEvent.ACTION_CANCEL) {
+            countTaps(a, ev);
+        }
         detector(a).onTouchEvent(ev);
         return Boolean.TRUE.equals(CONSUME.get(a));
+    }
+
+    /**
+     * 播放页双指缩放：放大进入清屏，缩小恢复。
+     *
+     * <p>返回 true 表示这段手势由模块消费；未识别到双指时返回 false，
+     * 不影响原有的双击/长按。
+     */
+    private static boolean handlePinch(Activity a, MotionEvent ev) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            // 新的一次触摸：清掉上一次可能没收到 UP 的残留状态，否则会一直消费触摸
+            PINCHES.remove(a);
+            return false;
+        }
+        Pinch p = PINCHES.get(a);
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            if (ev.getPointerCount() == 2) {
+                p = new Pinch();
+                p.startDist = pinchDist(ev);
+                PINCHES.put(a, p);
+                TAPS.remove(a);   // 捏合的第一根手指不再参与双击计数
+                cancelHostGesture(a, ev);   // 让宿主取消已开始的长按/单击序列
+                logFile("pinch start dist=" + (int) p.startDist);
+                return true;
+            }
+            return p != null;
+        }
+        if (p == null) {
+            return false;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (ev.getPointerCount() >= 2 && !p.triggered && p.startDist >= dp(a, 24)) {
+                float ratio = pinchDist(ev) / p.startDist;
+                if (ratio >= 1.20f) {
+                    p.triggered = true;
+                    enterForcedClear(a);
+                } else if (ratio <= 0.83f) {
+                    p.triggered = true;
+                    exitForcedClear(a);
+                }
+            }
+            return true;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            p.ended = true;
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            PINCHES.remove(a);
+            return true;
+        }
+        return true;
+    }
+
+    private static float pinchDist(MotionEvent ev) {
+        if (ev.getPointerCount() < 2) {
+            return 0f;
+        }
+        float dx = ev.getX(0) - ev.getX(1);
+        float dy = ev.getY(0) - ev.getY(1);
+        return (float) Math.hypot(dx, dy);
+    }
+
+    /**
+     * 双指捏合开始时，给宿主补一个 ACTION_CANCEL。
+     *
+     * <p>第一根手指的 ACTION_DOWN 已经先送到了宿主；如果不取消，宿主的长按
+     * （临时倍速 / 播放设置弹层）仍会在 500ms 后触发 —— 实测捏合会弹出倍速设置。
+     * 这里直接对 DecorView 派发取消事件，绕过模块自己的 Activity.dispatchTouchEvent
+     * hook，避免递归。
+     */
+    private static void cancelHostGesture(Activity a, MotionEvent src) {
+        try {
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor == null) {
+                return;
+            }
+            decor.cancelLongPress();
+            long now = SystemClock.uptimeMillis();
+            MotionEvent cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL,
+                    src.getX(0), src.getY(0), 0);
+            cancel.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+            // DecorView.dispatchTouchEvent 会转给 Window.Callback（Activity），
+            // 不加这个开关会重新进入 onTouch，把刚建立的 PINCHES 状态当成 CANCEL 清掉。
+            sSynthCancel = true;
+            try {
+                decor.dispatchTouchEvent(cancel);
+            } finally {
+                sSynthCancel = false;
+            }
+            cancel.recycle();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 双指清屏适用的页面：二级播放页、横屏播放页，以及任何「屏上确实有视频」的页面。
+     * 最后一条覆盖首页信息流里的视频卡片 —— 用户实际就是在这些全屏播放的画面上捏合。
+     */
+    private static boolean isPinchPage(Activity a) {
+        if (a == null) {
+            return false;
+        }
+        String cn = a.getClass().getName();
+        if (isPlayPage(a) || cn.endsWith("ShortSeriesLandActivity")) {
+            return true;
+        }
+        return hasVideoOverlay(a) && hasVideoOnScreen(a);
+    }
+
+    private static void enterForcedClear(Activity a) {
+        FORCED_CS.put(a, Boolean.TRUE);
+        FORCED_HIDE_SEQ.remove(a);
+        FORCED_HIDE_AT.remove(a);
+        LAST_TOUCH.put(a, SystemClock.uptimeMillis());
+        View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+        int hidden = 0;
+        if (decor instanceof ViewGroup) {
+            hidden = hideControlsNow(a, (ViewGroup) decor);
+            FORCED_HIDE_SEQ.put(a, sAttachSeq);
+            FORCED_HIDE_AT.put(a, SystemClock.uptimeMillis());
+        }
+        logFile("pinch: clear screen -> hide " + hidden);
+    }
+
+    private static void exitForcedClear(Activity a) {
+        FORCED_CS.remove(a);
+        FORCED_HIDE_SEQ.remove(a);
+        FORCED_HIDE_AT.remove(a);
+        restoreIdleHidden(a);
+        LAST_TOUCH.put(a, SystemClock.uptimeMillis());
+        logFile("pinch: restore");
     }
 
     /**
@@ -2878,7 +4738,18 @@ public final class UiController {
      * 双击暂停/恢复等原生手势按宿主原样工作。
      */
     private static boolean landscapeGesture(Activity a) {
-        return Config.doubleTapComment(a) && Config.landscapeGesture(a);
+        /*
+         * 横屏三击打开评论区：**已下线（永远返回 false）**。
+         *
+         * 原因：这条路径要求在 900ms 内连吞三次点击（前两击必须整段吞掉，否则宿主的
+         * 双击/暂停会打断序列），而横屏下宿主的播放器手势本来就密（单击暂停、
+         * 双击、横向拖动进度），实测三击根本接不上，功能形同不存在；
+         * 更糟的是为了接第三击而吞掉前两击，会把宿主的单击暂停一起吃掉。
+         *
+         * 下线后横屏完全不计数、不吞点击，手势全部交还宿主 —— 这是正确默认。
+         * 设置面板里对应的开关也一并去掉了，避免留一个点了没反应的开关。
+         */
+        return false;
     }
 
     /**
@@ -2892,19 +4763,27 @@ public final class UiController {
      *         （打开评论区但视频停住）；放行 tap2 则 tap1 暂停 → tap2 恢复，净效果=播放中。
      */
     private static boolean needSwallow(Activity a) {
-        return isLandscape(a) && Config.landscapeGesture(a);
+        // 横屏三击已下线（见 landscapeGesture）：横屏不再接管、也不再吞点击。
+        // 这里不再读 Config.landscapeGesture —— 否则老用户存过 dt_land=true，
+        // 开关虽然从面板移除了，仍会继续吞掉横屏的单击暂停。
+        return false;
     }
 
     /**
      * 模块是否接管本页面的双击/三击手势。
-     * 竖屏恒为是；横屏只有「横屏手势」开关开着才算接管。
+     * 竖屏接管；**横屏一律不接管**（三击已下线，手势全部交还宿主）。
      *
      * <p>这里必须与 {@link #needSwallow} 用同一判据：只要有一处认为
      * 「横屏不接管」，onDoubleTap hook 就不能屏蔽宿主 —— 否则宿主收不到
      * 完整连击、模块又不处理，双击暂停就会两头落空。
+     * 另加「本页确实有在屏视频」：搜索页/我的页没有视频时，双击与三击
+     * 全部还给宿主，不再出现「没视频也能开评论区」。
      */
     public static boolean gestureTakeover(Activity a) {
-        return isLandscape(a) ? landscapeGesture(a) : Config.doubleTapComment(a);
+        if (isLandscape(a)) {
+            return false;
+        }
+        return commentGestureEnabled(a);
     }
 
     /**
@@ -2913,13 +4792,15 @@ public final class UiController {
      * 它的「双击点赞」「双击暂停」就都不会发生。
      */
     private static void countTaps(Activity a, MotionEvent ev) {
-        if (!Config.doubleTapComment(a)) {
-            return;
-        }
         Tap t = TAPS.get(a);
         if (t == null) {
             t = new Tap();
             TAPS.put(a, t);
+        }
+        if (!commentGestureEnabled(a)) {
+            t.count = 0;
+            t.swallow = false;
+            return;
         }
         int action = ev.getActionMasked();
         boolean land = isLandscape(a);
@@ -3197,6 +5078,9 @@ public final class UiController {
      * 评论区入口的候选类名后缀。
      * 首页与播放页的右侧互动栏都是同一个 ShortSeriesRightView，
      * 其中「评论」这一格是混淆类 impl.rightview.b（它的可点击子节点才是真正响应点击的）。
+     *
+     * <p>7.4.7.32 起这一格连类名都换了（`qg5.n`），后缀规则全部落空 —— 但 id 还是 `cke`，
+     * 所以优先按 id 找（见 {@link #COMMENT_IDS}）。
      */
     private static final String[] COMMENT_CLASSES = {
             "impl.rightview.b",
@@ -3205,9 +5089,20 @@ public final class UiController {
             // 横屏全屏底部动作行里的「评论」格（同排是 点赞 DiggLayout / 收藏 CollectLayout /
             // 弹幕 / 倍速 1.0x / 清晰度 720P / 选集）。竖屏没有这一行，
             // 所以放在最后，不会改变竖屏既有行为。
+            //
+            // 不写裸 "CommentLayout"：7.4 的详情页里有个
+            // SeriesDetailPlayletCommentLayout（剧评区），会被裸后缀命中，
+            // 双击就跳到「剧评」页 —— 用户反馈的「双击打开成详情页」正是这个。
             "toplayer.CommentLayout",
-            "CommentLayout",
     };
+
+    /**
+     * 「评论」那一格的稳定 id。
+     *
+     * <p>7.4.7.32 右栏四格的类名全被混淆（收藏 `ssbiz.collect.ui.b` / 评论 `qg5.n` /
+     * 点赞 `ssbiz.like.ui.b` / 分享 `pi5.i`），只有 id 还是可读的 `cke`。
+     */
+    private static final String[] COMMENT_IDS = {"cke"};
 
     public static void openComment(Activity a) {
         if (!isHost(a)) {
@@ -3288,15 +5183,38 @@ public final class UiController {
         return cls.substring(dot + 1) + "/" + id + (v.isClickable() ? "" : "!c");
     }
 
-    /** 视图是否真的在当前屏幕内（预 inflation 的页外实例会被这个条件排除）。 */
+    /**
+     * 视图是否真的落在当前这一屏里。
+     *
+     * <p>**横向也必须判**：7.4 的详情页是 Compose 横向分页，剧评区在 x=1200（屏外）
+     * 挂着且 {@code isShown()=true}，只判纵向会把它当成可见 ——
+     * 双击就会点到离屏页的「剧评」入口。预加载的页外实例同理。
+     */
     private static boolean onScreen(View v, Activity a) {
-        if (v == null || !v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) {
+        return onScreen(v, a, false);
+    }
+
+    /**
+     * @param allowHidden 放宽「自身/祖先可见」：横屏控制栏会整层隐藏，
+     *                    但 performClick 照常派发；此时仍要求**位置在屏内**。
+     */
+    private static boolean onScreen(View v, Activity a, boolean allowHidden) {
+        if (v == null) {
             return false;
+        }
+        if (!allowHidden && !v.isShown()) {
+            return false;
+        }
+        if (v.getWidth() <= 0 || v.getHeight() <= 0) {
+            // 整格被 GONE 时宽高一并清零，位置没有意义，只能靠放宽模式放行
+            return allowHidden;
         }
         int[] loc = new int[2];
         v.getLocationOnScreen(loc);
+        int w = a.getResources().getDisplayMetrics().widthPixels;
         int h = a.getResources().getDisplayMetrics().heightPixels;
-        return loc[1] + v.getHeight() > 0 && loc[1] < h;
+        return loc[0] < w && loc[0] + v.getWidth() > 0
+                && loc[1] < h && loc[1] + v.getHeight() > 0;
     }
 
     /**
@@ -3308,6 +5226,25 @@ public final class UiController {
      *                    但这类视图的 {@code performClick()} 依然有效（它不检查可见性）。
      */
     private static View findCommentByClass(Activity a, View decor, boolean allowHidden) {
+        // id 优先：7.4.7.32 右栏四格类名全混淆，只有评论格还留着 id=cke
+        for (String name : COMMENT_IDS) {
+            int id = resId(decor, name);
+            if (id == 0) {
+                continue;
+            }
+            List<View> found = new ArrayList<>();
+            findAllById(decor, id, found);
+            for (View v : found) {
+                if (!onScreen(v, a, allowHidden)) {
+                    continue;
+                }
+                View c = firstClickable(v, allowHidden);
+                if (c != null) {
+                    logFile("comment id=" + name + " -> " + viewTag(c));
+                    return c;
+                }
+            }
+        }
         for (String suffix : COMMENT_CLASSES) {
             for (View v : collectByClassSuffix(decor, suffix)) {
                 if (allowHidden) {
@@ -3364,10 +5301,27 @@ public final class UiController {
         return cur != null ? cur : v;
     }
 
+    /**
+     * 按 contentDescription 找控件，但**排除输入框**。
+     *
+     * <p>7.4.7.32 的评论输入框 contentDescription 是「有趣评论千千万，不如你也来一条？」，
+     * 里面带「评论」两个字，旧规则会把它当成评论区入口 —— 双击直接弹出输入法，
+     * 而不是打开评论列表（用户实测反馈的 bug）。
+     */
     private static View findByDescription(View root, String key) {
+        if (root == null) {
+            return null;
+        }
+        String cn = root.getClass().getName();
+        if (root instanceof android.widget.EditText || cn.contains("EditText")
+                || cn.contains("Input")) {
+            return null;
+        }
         CharSequence cd = root.getContentDescription();
         if (cd != null && cd.toString().contains(key)) {
-            return root;
+            if (!isCommentInputHint(cd.toString())) {
+                return root;
+            }
         }
         if (root instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) root;
@@ -3379,6 +5333,13 @@ public final class UiController {
             }
         }
         return null;
+    }
+
+    /** 输入框的引导文案特征：出现任意一条就说明这是「写评论」，不是「看评论」。 */
+    private static boolean isCommentInputHint(String desc) {
+        return desc.contains("来一条") || desc.contains("说点什么")
+                || desc.contains("写评论") || desc.contains("发评论")
+                || desc.contains("善语结善缘") || desc.contains("友善");
     }
 
     /** 兜底：取屏幕右侧那一列可点击控件里的第 index 个（0=收藏 1=评论 2=点赞 3=分享）。 */

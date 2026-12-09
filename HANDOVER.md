@@ -13,8 +13,37 @@
 | 形态 | 纯 Java，约 30 个类，**无 Gradle**，界面全部代码构建（无 layout XML） |
 | 构建 | `python module/build.py` → `out/RGTools-<版本>.apk` |
 | 改动风险最高 | `UiController.java` / `SettingsPanel.java` / `Config.java` / `PickerOverlay.java` |
-| 三条最危险的事实 | ①`HookBuilder.setId` 一出现会让**所有** hook 静默失效 ②点选隐藏选中大范围容器会让宿主黑屏甚至进不去，只能靠模块 App「功能 → 逐应用重置」自救 ③红果 7.4 视频容器锚点 `id=i62` 消失，透明度整层失效 |
-| 当前状态 | **3.25 / 116，单一源码线**；红果、番茄小说已实机验证，畅听部分功能待回归 |
+| 三条最危险的事实 | ①`HookBuilder.setId` 一出现会让**所有** hook 静默失效 ②点选隐藏选中大范围容器会让宿主黑屏甚至进不去，只能靠模块 App「功能 → 逐应用重置」自救 ③红果 7.4 起视频容器锚点 `id=i62` 被复用成设置行标题（v3.61 已改为「先校验 id 命中，再按画面兜底」） |
+| 当前状态 | **3.63 / 154，单一源码线**；红果 7.4.7.32 适配完成，并修掉透明度「一屏两档」、备案号隐藏失效两处缺陷；v3.63 新增横屏「更多」面板定时入口（只放定时）、定时胶囊实时剩余（分/秒）、定时页面跟随深浅色；稳态全量重扫 50~89 → 13~14 次/分（实测 `alpha audit bad=0`）；7.3.9.32 仅做 APK 静态对照、未实机回归 |
+
+---
+
+## 0. v3.62 变更速查（读代码前先看这一节）
+
+**删掉的**
+- `GrayPanel` / `GrayHook` / `GrayNames` / `GrayConfig`（1,499 行，零外部引用）
+- `ModuleState`（81 行，零外部引用）
+- 横屏三击打开评论区（`landscapeGesture` / `dt_land` 配置键 / 面板开关 / `needSwallow` 的吞点击路径）
+- `isDimmingActive()`（"压暗生效就每轮全量"的旧兜底，已被可见性事件取代）
+
+**新增的**
+- `UiController.onViewVisibilityChanged`：`RGModule.hookViewVisibility()` 挂 `View.setVisibility`，
+  这是"已有视图变可见"的唯一信号。过滤两道：已布局（宽高>0）+ 落在浮层根子树内
+- 每帧可见性校准（`enforceTreeAlpha` 第二段）：只对带 `TAG_WEHID` 的隐藏项，
+  对抗宿主把控件改回 VISIBLE（实测 436 次/分）
+- 四套自检日志：`alpha audit`（合成透明度）、`id xcheck`（整型 vs 字符串匹配）、
+  `wm@页面名`（备案号节点真实状态）、`cs-right`（右侧栏解析个数）、`perf 60s`（含 visBumps/logDrop/treeAlpha）
+
+**性能基线（红果 7.4.7.32 播放页，全局 15%）**
+- 全量重扫 50~89 → 13~26 次/分；扫描节点 282k → 90~104k/分
+- 单次应用 7.5ms → 2~3ms（id 规则整数化）
+- 主线程日志 I/O 峰值 64 次/秒 → 0（后台单写线程）
+
+**改代码时最容易踩的**
+- 全量路径**必须重新** `collectOverlayRoot`，不能用缓存（多页预加载会让缓存指向上一集实例）
+- 「每条分支只压一层」：`applyTreeAlpha` 遇到目标层即停，`dropNestedDimTargets` 摘掉内层目标
+- 判据类函数（`rightColumnHidden` / `collectTitleRows`）不要写死旧类名或只看单项 alpha，
+  必须与 `SLOT_RULES` 和全局透明度保持一致 —— 这次的三个 bug 都是"判据与实际不匹配"
 
 ---
 
@@ -44,14 +73,18 @@
 |---|---|
 | 设备 | 唯一在线：序列号 `JVPJJVV8J7HYZTS8`，`ro.product.model=22041216C`，Android 14 / SDK 34，KernelSU + LSPosed |
 | 宿主 | `com.phoenix.read` **7.3.9.32**；`com.dragon.read` **7.4.5.32**；`com.xs.fm` **6.7.8.32** |
-| 设备上模块 | `com.wodi.redguotools` **versionCode 116 / 3.25**（源码线，可直接覆盖安装） |
-| 验证状态 | 红果：面板 / 折叠 / 点选 / 撤销已回归；番茄小说：入口、面板、点选已验；畅听：适配完成，部分交互待用户自测 |
+| 设备上模块 | `com.wodi.redguotools` **versionCode 154 / 3.63**（源码线，可直接覆盖安装） |
+| 验证状态 | 红果 **7.3.9.32 与 7.4.7.32 均已实机回归**（v3.61/v3.62）。7.4.7.32 实测：`landing applied tab 7 via p2/2`、槽位 right/plbar/plprogress/plheader/plbottom/plhot/pldanmaku/feedfull/top/feedrec 全 HIT、`press speed 2.0 -> 2.5 (来源:长按)`、`resolution 720p -> 1080p`、`sleep-timer ok ix4.l`、`alpha audit: global=60 targets=23 bad=0`、`alpha: root id=i3y/i3x/i5d`；番茄小说、畅听部分功能待回归 |
 | 第 2 台真机 | Xiaomi 15 / Android 17，本次未连（adb 里没有） |
 | JDK | `C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot` |
 | build-tools | `_tools/sdk_tmp_bt/android-16`；platform jar `_tools/sdk_tmp_pf/android-35/android.jar`；libxposed `_tools/aar_x/classes.jar` |
 | adb | `D:/platform-tools/adb.exe`，**不要加 `-P`**（本机投屏软件占着 5037，加 -P 会永远拿不到设备） |
 
-⚠️ README「已验证环境」表现已同时列出 7.3.9.32 与 7.4.x。改代码前先确认设备当前宿主版本 —— 两版的视图锚点不同（7.4 起 `id=i62` 消失、播放设置弹层变 Compose）。
+⚠️ README「已验证环境」表现已同时列出 7.4.7.32 与 7.3.9.32。改代码前先确认设备当前宿主版本 —— 两版差异（v3.61 已做到按签名/来源兼容）：
+- 切 tab 入口：7.3.x 是 `u2`，7.4.7.32 是 `p2`（内部转 `q2` 6 参）
+- 倍速长按判据：7.3.x 靠混淆栈帧（`e55.l`/`bs4.c`），7.4.7.32 靠 `PlaybackSpeedChangeSource.LONG_PRESS`
+- 视频容器锚点：7.4.7.32 的 `id=i62` 被复用成设置行标题 TextView，必须走画面兜底
+- 播放设置弹层：7.4 起 Compose 实现。竖屏由 `SheetEntry` 在弹层窗口浮「⚙ ReadGuo ｜ ⏱ 定时」两枚胶囊；横屏「更多」面板是经典 View 的 Dialog（全屏透明 + END 重力 + 标题「更多」），v3.63 起只在右上角浮定时一枚（用户明确要求横屏不加设置入口）
 
 ---
 
@@ -100,13 +133,13 @@ MSYS_NO_PATHCONV=1 "$A" shell "monkey -p com.phoenix.read -c android.intent.cate
 |---|---|---|---|
 | `UiController.java` | 3678 | 红果核心引擎：1.2 s 循环、槽位隐藏、透明度、手势、长按面板入口、扫描、日志/树导出 | 同组件多实例（ViewPager 预加载），判当前页只能用 `y∈[0,屏高)`；隐藏一律 INVISIBLE 保占位 |
 | `SettingsPanel.java` | 1631 | 红果内设置面板（Dialog 卡片，92%×82%） | 返回键必须覆写 `Dialog.onBackPressed()`；只在一级页/`slots` 页显示固定操作行 |
-| `Config.java` | 811 | 全部配置读写，`rg_tools_cfg` SharedPreferences | 宿主进程与模块 App 共用；改默认值**不覆盖**设备已存值 |
+| `Config.java` | 811 | 全部配置读写，`rg_tools_cfg` SharedPreferences；`SLOT_RULES` 是组件显隐的锚点表 | 宿主进程与模块 App 共用；改默认值**不覆盖**设备已存值。锚点会随宿主版本变：7.4.7.32 实测 right=`id:hlg`、plbar=`id:j4t`、plprogress=`id:i97`（旧 id 全部保留做兼容），失效时用面板「扫描当前页面」重新取一条 |
 | `Theme.java` / `MiUi.java` | 530/720 | 视觉层两套：宿主内面板 / 模块 App | 签名不同（`Theme.round()` ≠ `MiUi.round()`），别混用 |
 | `Fanqie.java` / `Ct.java` | 458/668 | 番茄小说 / 畅听底栏精简 | 同一枚举值两边含义不同（番茄=书城，红果=剧场），策略不能共用 |
 | `FanqiePanel.java` | 900+ | 番茄+畅听共用面板（番茄长按「书城」，畅听长按「首页」左侧或顶部中央） | 与红果面板无共享代码；内容必须套 `ScrollView`，窗口固定 92%×82% |
 | `ScanHide.java` | 371 | 番茄/畅听的组件扫描+隐藏引擎（900 ms 循环） | 已藏的 View 尺寸归零，**必须让 `sHidden.containsKey` 的继续参与匹配**，否则一闪一闪 |
 | `PickerOverlay.java` | 832 | 悬浮球点选（红果/番茄/畅听都用） | 三重防吞触摸 `sTouching`/`sRootDown`/`insidePanel` 不可删 |
-| `PlayerTweaks.java` | 527 | 播放器画质/倍速/暂停 | 速度上限 **2.0x**，native 档位只有 {1.0,1.25,1.5,2.0} |
+| `PlayerTweaks.java` | 528 | 播放器画质/倍速/暂停 | 速度上限 **3.0x**。v3.61：长按判据改用 `PlaybackSpeedChangeSource.LONG_PRESS`（挂 `v2.view.adapter.a#V2` 与 `d#a` 只读来源，改写仍在 `PlaybackParams.setSpeed`）。**实测 7.3.9.32 也有这个枚举，新判据在旧版同样生效**，日志 `press speed 2.0 -> 2.5 (来源:长按)`；装不上时才退回旧混淆栈帧 `isTemporarySpeed()` |
 | `SleepTimer.java` | 245 | 定时关闭 → 熄屏 | 熄屏只能 root：`input keyevent 26`，先查 `PowerManager.isInteractive()` |
 | `AdBlock.java` | 329 | 广告总闸 + 四道闸门 | 别碰 `AttributionManager.hasHitAttribution()` |
 | `NoUpdate.java` | 361 | 拦改版升级弹窗 | 判据是**内容签名**（hook `Dialog.show()` 后延迟一帧判文案），不是类名 |
@@ -155,13 +188,15 @@ MSYS_NO_PATHCONV=1 adb shell "su -c 'cp /sdcard/xxx.xml /data/data/com.phoenix.r
 1. **`HookBuilder.setId` 是 `@SinceApi(API_102)`**，模块 `minApiVersion=100` → 任何一处 setId 会让**该文件的 hook 全部静默失效**。现有代码里一个都不能有。
 2. 隐藏一律 `INVISIBLE` 保占位（自定义清单除外，用 `GONE`）；判「真显示」用 `isShown()`，**不能看 tag**（切集复用实例、只改回 VISIBLE，tag 还在）。有效性只看实际 visibility。
 3. 规则 `cls:` 后缀匹配要求长度 ≥4；`id:` **必须先全树统计出现次数**，多份就降级 `@文案`（四个顶栏标签共用 `id:cx`，用 id 会一藏一排）。点选走 `UiController.ruleForPicked()`，计数必须走全树（点中的叶子不在 `scanBlocks` 的 blocks 里）。
-4. 先 `applyDesired` 再 `applyLayerAlpha`；已在层内不乘全局（`underAnyLayer`）；暂停还原要同时 `restoreLayerAlpha()`。透明度写入是**乘性**的 `WeakMap<View,float[]>`。
-5. 暂停期间**每轮**都要还原 slot alpha + `showHiddenForPause()` 重显；清屏模式不强制显示。清屏 `cs` 瞬时 false 用 `IDLE_CS_LOCK` 兜，onTouch 里要 remove 锁。
-6. 构建时源码里的中文特殊串要写成 `"\uXXXX"`；**Edit 工具会把转义还原成真中文** → 这类改动必须用 Python 写盘。同理，`NODE_TLS_REJECT_UNAUTHORIZED` 等环境变量别乱改。
-7. 宿主包名常量放 `Hosts`，**不能放 `RGModule`**（App 进程会 `NoClassDefFoundError`）。
-8. 面板配色跟随宿主：`Theme.of()` → `DarkMode.hostIsNight()` → `SkinManager.isNightMode()`（宿主深色是**换肤**，不是 uiMode）。
-9. 长按面板是**唯一**配置入口（模块 App 已无设置页）→ 入口宁可多放开，不可误封。判定三级：底栏第一格 → 按文案「首页」上溯可点祖先 → 底部左侧 1/5（该分支要求同屏有「剧场/我的」，否则二级页会误触进度条）。
-10. **不要过度交付**：只做用户明确要求的那一件事。用户会实时改面板配置，下结论前重拉配置。
+4. 先 `applyDesired` 再 `applyTreeAlpha`（多根：`i3y`/`i3x`/`i5d`）；透明度写入是**乘性**的 `WeakMap<View,float[]>`（`TREE_ALPHA`）。压到某一层即止 —— alpha 向下继承，父子各乘一次会变成 0.29²≈8%，底部剧名那行会暗到看不见。界面透明度滑杆走 `alphaFactor()` 开方映射（29%≈54%），改成线性会「29% 就全看不见」。**找不到根容器时不要 `restoreTreeAlpha()`**（只在关闭时还原），否则每次页面切换都闪一下。`applyAll` 会挂 `OnPreDrawListener`（`enforceTreeAlpha`）把宿主淡回的 alpha 拉回去；压暗生效期间周期循环改走全量重匹配（纵向预加载页没有挂载事件，靠缓存会漏掉新一集）。
+5. 双击评论入口：优先 `id:cke`（7.4.7.32 右栏四格类名全混淆，只有评论格 id 可读），类名后缀不要写裸 `CommentLayout` —— 详情页的 `SeriesDetailPlayletCommentLayout` 会被命中，双击变成打开剧评页。`onScreen` **必须同时判横向**：Compose 横向分页把详情页挂在 x=1200，且 `isShown()=true`。
+6. Compose 弹层入口（`SheetEntry.injectComposeEntry`）只能「挂在弹层自己的窗口上」，且**必须只认播放设置**：判据是 `FLAG_DIM_BEHIND` 为 0 且 `lp.width == MATCH_PARENT`（评论区带 dim、定宽 1200）。漏判就会每开一次评论飘一个「⚙ ReadGuo」。
+7. 暂停期间**每轮**都要还原 slot alpha + `showHiddenForPause()` 重显；清屏模式不强制显示。清屏 `cs` 瞬时 false 用 `IDLE_CS_LOCK` 兜，onTouch 里要 remove 锁。
+8. 构建时源码里的中文特殊串要写成 `"\uXXXX"`；**Edit 工具会把转义还原成真中文** → 这类改动必须用 Python 写盘。同理，`NODE_TLS_REJECT_UNAUTHORIZED` 等环境变量别乱改。
+9. 宿主包名常量放 `Hosts`，**不能放 `RGModule`**（App 进程会 `NoClassDefFoundError`）。
+10. 面板配色跟随宿主：`Theme.of()` → `DarkMode.hostIsNight()` → `SkinManager.isNightMode()`（宿主深色是**换肤**，不是 uiMode）。
+11. 长按面板是**唯一**配置入口（模块 App 已无设置页）→ 入口宁可多放开，不可误封。判定三级：底栏第一格 → 按文案「首页」上溯可点祖先 → 底部左侧 1/5（该分支要求同屏有「剧场/我的」，否则二级页会误触进度条）。
+12. **不要过度交付**：只做用户明确要求的那一件事。用户会实时改面板配置，下结论前重拉配置。
 
 ---
 
@@ -171,8 +206,9 @@ MSYS_NO_PATHCONV=1 adb shell "su -c 'cp /sdcard/xxx.xml /data/data/com.phoenix.r
 |---|---|---|---|
 | P1 | ~~版本线分裂~~ **已解决** | 3.21 起单一源码线，设备已覆盖安装 112→116 | 无需处理；发版只发源码构建产物 |
 | P2 | **畅听仍有部分交互未回归** | `Ct` 的底栏 / 我的页已验；面板滚动、已隐藏清单、撤销待在 6.7.8 上确认 | 重点验：面板能否上下滑动、逐条恢复是否即时生效、「长按首页左侧 / 顶部中央」是否稳定 |
-| P3 | **视频容器锚点 `id=i62` 在红果 7.4 已消失** | 7.4 上「界面透明度」整层失效，只剩槽位/清单生效 | 换锚点：从播放器 View 上溯找页面根，**别再用混淆 id**。7.3.9.32 上 i62 仍有效，所以当前没炸 |
-| P4 | **播放页长按注入失效（7.4）** | 7.4 把播放设置弹层改成 Compose，`SheetEntry` 插的行不出现 | 面板还有底部「首页」长按入口保底，不致命。若要在 7.4 恢复，需另找 Compose 侧入口 |
+| P3 | ~~界面透明度失效~~ **v3.61 已修** | 原实现压「视频容器的兄弟层」，收到的全是 Decor 级全屏空壳，压了没反应 | 现改为「浮层根容器子树逐节点压暗」：定位 7.4.7.32 的 `id=i3x`（首页）/`id=i3y`+`id=i5d`（播放页，**两个平级容器**，只压前一个则底部选集/剧名永远亮），只对**叶子控件和带背景容器** setAlpha —— 容器本身的 alpha 会被宿主持续重置回 1.0，压它无效（这是老 bug 的真因）。弹幕子树整段跳过，槽位已接管的视图不重复乘 |
+| P4 | ~~播放页长按注入失效（7.4）~~ **v3.61/v3.63 已处理** | 7.4 播放设置弹层是 Compose，插行不生效 | 竖屏改为在弹层窗口浮胶囊（⚙ ReadGuo ｜ ⏱ 定时）；横屏「更多」面板为经典 Dialog，v3.63 起只浮定时一枚 |
+| P4b | ~~双击变成弹出输入评论~~ **v3.61 已修** | 7.4.7.32 评论输入框的 contentDescription 是「有趣评论千千万，不如你也来一条？」，`findByDescription("评论")` 命中了它 | 现排除 EditText / 输入框类 / 引导文案（来一条・说点什么・写评论…）；实测首页双击开评论面板、播放页进 `CSSPlayletCommentListActivity` |
 | P5 | 旧计数规则不会自愈（`@10.8万` 之类） | 用户历史清单里这类规则永远匹配不到 | 面板「组件显隐 → 清空」后重扫一次即可，无法自动迁移 |
 | P6 | 状态栏隐藏是周期压制（跟 1.2 s 循环） | 开关关掉时若逻辑写错会主动 show() | 已修：关闭时只恢复 `SB_HIDDEN_MARK` 记过的，绝不主动 show |
 | P7 | 熄屏依赖 root + 守护进程 | 非 root 设备定时关屏只能停播 | 宿主 su 失败时写 `files/rg_guard/off.<uptime>.req`，由 `/data/adb/service.d/` 守护发键；KernelSU 只对白名单 uid 暴露 su |

@@ -310,6 +310,7 @@ public final class SettingsPanel {
 
     /* ==================== 一级：分组列表 ==================== */
 
+
     private static void renderHome(final Activity a, final Theme.Palette p) {
         if (sContent == null) {
             return;
@@ -345,10 +346,45 @@ public final class SettingsPanel {
                 + Config.alphaPercent(a) + "%", "display", true);
         entryRow(a, p, list, "组件显隐", slotsSummary(a) + " · 自定义清单 "
                 + customSummary(a), "slots", true);
-        entryRow(a, p, list, "播放控制", speedSummary(a) + " · 默认最高画质 · 定时关闭",
+        /*
+         * 副标题只列**本组真实存在的控制项**。
+         *
+         * 旧文案写的是「常规 跟随宿主 · 长按 2.0x · 默认最高画质 · 定时关闭」，
+         * 但其中两项在本面板并无对应控制：倍速（常规/长按）已合并进红果官方
+         * 「设置 → 播放」，定时关闭也没有模块开关（它是对宿主定时关闭的增强，
+         * 直接在红果自己的定时关闭里用）。宣传没有入口的东西，比不写更糟。
+         */
+        entryRow(a, p, list, "播放控制", "最高画质 · 弹幕 · 双击评论区 · 定时熄屏",
                 "play", true);
+        // 启动页 / 两个倍速项：红果官方设置里没有（或不好找），一级直显，右侧显示当前值
+        quickRow(a, p, list, "默认启动页", "冷启动直接进入的页面", landingLabel(a), true,
+                new ValuePicker() {
+                    @Override
+                    public void pick(Activity act, TextView valueView) {
+                        showLanding(act, valueView);
+                    }
+                });
+        quickRow(a, p, list, "默认倍数", "起播自动应用的播放速度（下一集起效）",
+                normalSpeedLabel(a), true,
+                new ValuePicker() {
+                    @Override
+                    public void pick(Activity act, TextView valueView) {
+                        showNormalSpeed(act, valueView);
+                    }
+                });
+        quickRow(a, p, list, "默认长按倍速", "长按画面边缘时的加速倍率 · 可选 1.25~3.0x",
+                pressSpeedLabel(a), true,
+                new ValuePicker() {
+                    @Override
+                    public void pick(Activity act, TextView valueView) {
+                        showPressSpeed(act, valueView);
+                    }
+                });
         entryRow(a, p, list, "净化", cleanSummary(a), "clean", true);
-        entryRow(a, p, list, "交互", "模块入口 · 双击评论 · 清屏 · 升级弹窗", "more", false);
+        // 副标题必须和 buildPanelGroup 的实际内容一致：
+        // 「双击评论」在本组没有开关（它在「播放控制」里），已去掉；
+        // 「模块入口 / 清屏 / 升级弹窗」正好对应长按唤出、弹层入口、清屏自动收起、双指清屏、屏蔽升级。
+        entryRow(a, p, list, "交互", "模块入口 · 清屏 · 升级弹窗", "more", true);
 
         // 输出视图树：调试用，放一级，省得为了拿一份树先进二级
         LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
@@ -438,6 +474,182 @@ public final class SettingsPanel {
     }
 
     /* ==================== 二级：具体分组 ==================== */
+
+    /** 一级「直显值」行的选择回调：valueView 用于选完后就地刷新右侧文字。 */
+    private interface ValuePicker {
+        void pick(Activity a, TextView valueView);
+    }
+
+    /**
+     * 一级列表里的「直显值」行：样式与 {@link #entryRow} 一致，但右侧显示当前值、
+     * 点击弹选择框而不是进二级分组（启动页 / 默认倍速这类高频单项走这里）。
+     */
+    private static TextView quickRow(final Activity a, final Theme.Palette p, LinearLayout parent,
+                                     String title, String summary, String value,
+                                     boolean dividerAfter, final ValuePicker picker) {
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(Theme.pressable(a, p));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setPadding(0, Theme.dp(a, 13), 0, Theme.dp(a, 13));
+
+        LinearLayout col = new LinearLayout(a);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView t = Theme.rowTitle(a, p, title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        col.addView(t);
+        TextView s = Theme.rowSummary(a, p, summary);
+        s.setPadding(0, Theme.dp(a, 4), 0, 0);
+        col.addView(s);
+        row.addView(col, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView val = Theme.value(a, p, value);
+        val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        val.setTextColor(p.sub);
+        val.setPadding(Theme.dp(a, 8), 0, 0, 0);
+        row.addView(val);
+
+        TextView arrow = Theme.value(a, p, "\u203A");
+        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        arrow.setTextColor(p.sub);
+        arrow.setPadding(Theme.dp(a, 4), 0, 0, 0);
+        row.addView(arrow);
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                picker.pick(a, val);
+            }
+        });
+
+        parent.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (dividerAfter) {
+            divider(a, p, parent);
+        }
+        return val;
+    }
+
+    /* ---------------- 默认倍速（一级直显） ---------------- */
+
+    /** 常规倍速档位 ×100：0.5~3.0，0.25 一档（与红果官方档位一致）。 */
+    private static final int[] SPEED_X100 = {50, 75, 100, 125, 150, 175, 200, 225, 250, 275, 300};
+    private static final String[] SPEED_X100_NAMES = {
+            "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "1.75x",
+            "2.0x", "2.25x", "2.5x", "2.75x", "3.0x"};
+
+    /** 长按倍速档位 ×100：1.25~3.0，0.25 一档。
+     *  下限取 1.25x —— 低于它长按就没有加速意义（本来就是为了比常规倍速更快）。 */
+    private static final int[] PRESS_X100 = {125, 150, 175, 200, 225, 250, 275, 300};
+    private static final String[] PRESS_NAMES = {
+            "1.25x", "1.5x", "1.75x", "2.0x", "2.25x", "2.5x", "2.75x", "3.0x"};
+
+    /** 把任意 ×100 值吸附到指定档位数组里最近的下标。 */
+    private static int stepOf(int[] arr, int x100) {
+        int best = 0;
+        int bestDiff = Integer.MAX_VALUE;
+        for (int i = 0; i < arr.length; i++) {
+            int diff = Math.abs(arr[i] - x100);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private static String normalSpeedLabel(Activity a) {
+        return Config.speedCustomOn(a)
+                ? (Config.speedCustom(a) / 100f) + "x"
+                : "跟随宿主";
+    }
+
+    private static void showNormalSpeed(final Activity a, final TextView val) {
+        final boolean on = Config.speedCustomOn(a);
+        int checked = on ? stepOf(SPEED_X100, Config.speedCustom(a)) + 1 : 0;
+        String[] items = new String[SPEED_X100_NAMES.length + 1];
+        items[0] = "跟随宿主（不自定义）";
+        System.arraycopy(SPEED_X100_NAMES, 0, items, 1, SPEED_X100_NAMES.length);
+        new AlertDialog.Builder(a)
+                .setTitle("默认倍数")
+                .setSingleChoiceItems(items, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        if (which == 0) {
+                            Config.setSpeedCustomOn(a, false);
+                        } else {
+                            Config.setSpeedCustomOn(a, true);
+                            Config.setSpeedCustom(a, SPEED_X100[which - 1]);
+                        }
+                        val.setText(normalSpeedLabel(a));
+                        d.dismiss();
+                        android.widget.Toast.makeText(a, "下一集起效",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        try {
+                            renderHome(a, Theme.of(a));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private static String pressSpeedLabel(Activity a) {
+        return (Config.pressSpeedCustom(a) / 100f) + "x";
+    }
+
+    /** 模块自建定时关闭的档位（分钟，0 = 关）。 */
+    private static final int[] SLEEP_MIN = {0, 1, 5, 10, 15, 30, 60};
+    private static final String[] SLEEP_NAMES = {
+            "关", "1 分钟", "5 分钟", "10 分钟", "15 分钟", "30 分钟", "60 分钟"};
+
+    private static void showSleepTimer(final Activity a, final TextView val) {
+        int cur = Config.sleepTimerMin(a);
+        int checked = 0;
+        for (int i = 0; i < SLEEP_MIN.length; i++) {
+            if (SLEEP_MIN[i] == cur) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(a)
+                .setTitle("定时关闭（模块自建）")
+                .setSingleChoiceItems(SLEEP_NAMES, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        SleepTimer.startModuleTimer(a, SLEEP_MIN[which]);
+                        val.setText(SleepTimer.timerLabel(a));
+                        d.dismiss();
+                        android.widget.Toast.makeText(a,
+                                SLEEP_MIN[which] == 0 ? "定时关闭已取消" : "到点会停播并熄屏",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private static void showPressSpeed(final Activity a, final TextView val) {
+        int checked = stepOf(PRESS_X100, Config.pressSpeedCustom(a));
+        new AlertDialog.Builder(a)
+                .setTitle("默认长按倍速")
+                .setSingleChoiceItems(PRESS_NAMES, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        Config.setPressSpeedCustom(a, PRESS_X100[which]);
+                        val.setText(pressSpeedLabel(a));
+                        d.dismiss();
+                        android.widget.Toast.makeText(a, "长按画面边缘时按该倍速加速",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
 
     private static void renderGroup(Activity a, Theme.Palette p, String key, String title) {
         if (sContent == null) {
@@ -677,11 +889,6 @@ public final class SettingsPanel {
         return cur.isEmpty() ? "全部显示" : "已隐藏 " + cur.replace("|", "、");
     }
 
-    private static String speedSummary(Activity a) {
-        return "常规 " + (Config.speedCustom(a) / 10f) + "x · 长按 "
-                + (Config.pressSpeedCustom(a) / 10f) + "x";
-    }
-
     private static String customSummary(Activity a) {
         List<String[]> list = Config.overlayList(a);
         if (list.isEmpty()) {
@@ -792,7 +999,8 @@ public final class SettingsPanel {
                 });
         TextView alphaHint = Theme.hint(a, p,
                 "首页 / 二级页上视频以外的所有浮层统一乘这个系数；单项滑杆再叠加。"
-                        + "设置会保存，拉回 100% 即恢复原样。");
+                        + "数值做开方映射，低数值段抬亮（29% 约等于 54% 不透明度），"
+                        + "拉到 0 才是完全隐藏，拉回 100% 恢复原样。");
         alphaHint.setPadding(0, 0, 0, Theme.dp(a, 6));
         alphaCard.addView(alphaHint);
 
@@ -1037,6 +1245,17 @@ public final class SettingsPanel {
                                            LinearLayout root) {
         LinearLayout card = groupCard(a, p, root, "播放控制", false);
 
+        /*
+         * 说明这一组里到底有什么，避免把别处的设置误当成这里的。
+         * 倍速不在这里 —— 它在上一屏的「默认倍数 / 默认长按倍速」两行；
+         * 定时关闭也没有模块开关（它是对红果自身定时关闭的增强，直接在宿主里用）。
+         */
+        TextView groupHint = Theme.hint(a, p,
+                "本组含最高画质 / 弹幕 / 双击评论区。倍速在上一屏的「默认倍数」「默认长按倍速」两行。");
+        groupHint.setPadding(0, 0, 0, Theme.dp(a, 6));
+        card.addView(groupHint);
+        divider(a, p, card);
+
         switchRow(a, p, card, "默认最高画质", Config.maxQuality(a),
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
@@ -1064,15 +1283,6 @@ public final class SettingsPanel {
         card.addView(dmHint);
         divider(a, p, card);
 
-        switchRow(a, p, card, "自定义倍速（关闭 = 跟随宿主）", Config.speedCustomOn(a),
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton b, boolean v) {
-                        Config.setSpeedCustomOn(a, v);
-                    }
-                });
-        divider(a, p, card);
-
         switchRow(a, p, card, "双击打开评论区", Config.doubleTapComment(a),
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
@@ -1082,76 +1292,27 @@ public final class SettingsPanel {
                 });
         divider(a, p, card);
 
-        // 倍速滑杆与横屏手势：每个都有说明文字，收进折叠行
-        final Expander ex = expander(a, p, card, "playdetail", "倍速调节与横屏手势",
-                speedSummary(a), true);
-        final TextView speedLabel = blockLabelRow(a, p, ex.body,
-                "常规倍速", (Config.speedCustom(a) / 10f) + "x");
-        SeekBar sbSpeed = new SeekBar(a);
-        sbSpeed.setMax(10);   // 10~20 => 1.0x~2.0x（引擎对速率的硬上限，同长按）
-        sbSpeed.setProgress(Config.speedCustom(a) - 10);
-        Theme.styleSeekBar(p, sbSpeed);
-        sbSpeed.setOnSeekBarChangeListener(new SimpleSeek() {
-            @Override
-            public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                if (!fromUser) {
-                    return;
-                }
-                int x10 = value + 10;
-                speedLabel.setText((x10 / 10f) + "x");
-                Config.setSpeedCustom(a, x10);
-                ex.summary.setText(speedSummary(a));
-            }
-        });
-        ex.body.addView(sbSpeed);
-        TextView speedHint = Theme.hint(a, p,
-                "上限 2.0x：常规与长按是同一条播放器通路，native 引擎把超过 2.0 的请求降档——"
-                        + "实测官方面板的 3.0x 实际只有约 1.5x，2.0x 已是真实上限。");
-        speedHint.setPadding(0, 0, 0, Theme.dp(a, 6));
-        ex.body.addView(speedHint);
+        switchRow(a, p, card, "定时关闭到点熄屏", Config.sleepScreenOff(a),
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean v) {
+                        Config.set(a, "sleep_off", v);
+                    }
+                });
+        TextView sleepHint = Theme.hint(a, p,
+                "计时与到点停播用红果自己的「定时关闭」。打开后，到点还会把屏幕直接熄灭"
+                        + "（需要给 ReadGuo 授予 root）；关闭则只停播、屏幕保持亮着。");
+        sleepHint.setPadding(0, 0, 0, Theme.dp(a, 6));
+        card.addView(sleepHint);
 
-        final TextView pressLabel = blockLabelRow(a, p, ex.body,
-                "长按倍速", (Config.pressSpeedCustom(a) / 10f) + "x");
-        SeekBar sbPress = new SeekBar(a);
-        sbPress.setMax(10);   // 10~20 => 1.0x~2.0x（宿主引擎对速率有 2.0x 硬上限）
-        sbPress.setProgress(Config.pressSpeedCustom(a) - 10);
-        Theme.styleSeekBar(p, sbPress);
-        sbPress.setOnSeekBarChangeListener(new SimpleSeek() {
-            @Override
-            public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                if (!fromUser) {
-                    return;
-                }
-                int x10 = value + 10;
-                pressLabel.setText((x10 / 10f) + "x");
-                Config.setPressSpeedCustom(a, x10);
-                ex.summary.setText(speedSummary(a));
-            }
-        });
-        ex.body.addView(sbPress);
-        TextView pressHint = Theme.hint(a, p,
-                "在画面边缘长按临时提速到该倍率，松手恢复常规倍速。上限 2.0x：播放器引擎（native）把超过 2.0 的请求降档——实测官方面板的 3.0x 也只有约 1.5x，2.0x 已是真实上限。");
-        pressHint.setPadding(0, 0, 0, Theme.dp(a, 6));
-        ex.body.addView(pressHint);
-
-        // 横屏是另一套 Activity，与宿主的原生手势互斥：三击必须吞掉前两击，
-        // 宿主就收不到双击 → 横屏暂停失效。默认关闭，说明写在面板上避免当 bug。
-        Switch swLand = Theme.makeSwitch(a, p,
-                "横屏三击打开评论区（开启后横屏双击不再暂停）",
-                Config.landscapeGesture(a));
-        swLand.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton b, boolean v) {
-                Config.set(a, "dt_land", v);
-            }
-        });
-        ex.body.addView(swLand);
-        TextView landHint = Theme.hint(a, p,
-                "横屏单击=切换控制栏，双击=暂停。三击 =「双击 + 再补一下」，"
-                        + "两者是包含关系无法同时生效：开启则三击开评论区、横屏双击不再暂停；"
-                        + "关闭则横屏保持原生双击暂停。");
-        landHint.setPadding(0, 0, 0, Theme.dp(a, 4));
-        ex.body.addView(landHint);
+        /*
+         * v3.62：「横屏三击打开评论区」整块入口下线。
+         *
+         * 这条路径要求 900ms 内连吞三次点击才能接住第三击，而横屏下宿主自己的
+         * 手势很密（单击暂停、双击、横向拖动进度），真机上三击基本接不上；
+         * 更糟的是为了接第三击必须吞掉前两击，会把宿主的单击暂停一起吃掉。
+         * 留着开关等于留一个点了没反应的开关，所以直接移除。
+         */
     }
 
     /* ==================== 分组四：面板与交互 ==================== */
@@ -1196,6 +1357,14 @@ public final class SettingsPanel {
                     }
                 });
         divider(a, p, card);
+        switchRow(a, p, card, "双指放大清屏 / 缩小恢复（播放页）", Config.pinchClear(a),
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean v) {
+                        Config.setPinchClear(a, v);
+                    }
+                });
+        divider(a, p, card);
         TextView idleLabel = blockLabelRow(a, p, card,
                 "清屏自动收起（仅二级播放页）", Config.clearIdleSec(a) + " 秒");
         SeekBar sbIdle = new SeekBar(a);
@@ -1214,6 +1383,56 @@ public final class SettingsPanel {
             }
         });
         card.addView(sbIdle);
+        divider(a, p, card);
+        final TextView landVal = blockLabelRow(a, p, card, "默认落地页", landingLabel(a));
+        landVal.setTextColor(p.ghostInk);
+        landVal.setClickable(true);
+        landVal.setPadding(Theme.dp(a, 8), Theme.dp(a, 4), 0, Theme.dp(a, 4));
+        landVal.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLanding(a, landVal);
+            }
+        });
+        TextView landHint = Theme.hint(a, p, "冷启动时跳到指定页面；带参数的外部跳转（通知、金币入口）不受影响。");
+        landHint.setPadding(0, Theme.dp(a, 6), 0, 0);
+        card.addView(landHint);
+    }
+
+    /* ---------------- 默认落地页 ---------------- */
+
+    private static String landingLabel(Activity a) {
+        int v = Config.landingTab(a);
+        for (int i = 0; i < LandingTab.VALUES.length; i++) {
+            if (LandingTab.VALUES[i] == v) {
+                return LandingTab.NAMES[i];
+            }
+        }
+        return LandingTab.NAMES[0];
+    }
+
+    private static void showLanding(final Activity a, final TextView val) {
+        int cur = Config.landingTab(a);
+        int checked = 0;
+        for (int i = 0; i < LandingTab.VALUES.length; i++) {
+            if (LandingTab.VALUES[i] == cur) {
+                checked = i;
+            }
+        }
+        new AlertDialog.Builder(a)
+                .setTitle("默认落地页")
+                .setSingleChoiceItems(LandingTab.NAMES, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        Config.setLandingTab(a, LandingTab.VALUES[which]);
+                        val.setText(LandingTab.NAMES[which]);
+                        d.dismiss();
+                        android.widget.Toast.makeText(a, "下次冷启动生效",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     /* ==================== 分组五：自定义隐藏清单（并入「组件显隐」页） ==================== */

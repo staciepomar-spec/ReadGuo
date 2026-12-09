@@ -50,6 +50,15 @@ final class PlayerTweaks {
     private static volatile Object sMaxRes;   // Resolution.ExtremelyHigh（兜底 SuperHigh/High）
     private static volatile String sStatus;   // 安装结果（Activity 出现后延迟落盘）
 
+    /* ---- 7.4.x：宿主把「倍速变更来源」显式化了，用它替代失效的栈帧判据 ---- */
+
+    /** PlaybackSpeedChangeSource 枚举常量（长按）。 */
+    private static volatile Object sSrcLongPress;
+    /** 是否装上了来源感知钩子；装上后不再依赖混淆类名。 */
+    private static volatile boolean sSourceHook;
+    /** 当前是否处在长按提速中（来源钩子维护；时间戳复用 sPressAt）。 */
+    private static volatile boolean sPressActive;
+
     /** 供 onActivityCreated 延迟落盘：hook 安装在 Activity 出现前，logFile 当时不可用。 */
     static String status() {
         return sStatus;
@@ -78,7 +87,19 @@ final class PlayerTweaks {
                     .intercept(chain -> {
                         float orig = (Float) chain.getArg(0);
                         boolean customOn = speedOn();
-                        if (isTemporarySpeed()) {
+                        if (sSourceHook) {
+                            // 7.4.x：长按通路由 adapter.a#V2 的「来源」参数标记，
+                            // 这里只按状态改写，不再回溯栈帧（混淆名每版都变）。
+                            // 8 秒没有写入仍停在「长按中」视为状态残留（宿主偶尔
+                            // 不给 LONG_PRESS_RELEASE），清掉以免把常规写入当提速。
+                            if (sPressActive
+                                    && android.os.SystemClock.uptimeMillis() - sPressAt > 8000L) {
+                                sPressActive = false;
+                            }
+                            if (sPressActive) {
+                                return onSourcePress(chain, orig, customOn);
+                            }
+                        } else if (isTemporarySpeed()) {
                             return onPressPath(chain, orig, customOn);
                         }
                         // 常规通路（用户选速 / 起播写速 / 宿主的其他设定）。
@@ -112,11 +133,18 @@ final class PlayerTweaks {
                         return chain.proceed();
                     });
 
+            // 2.5) 倍速来源（7.4.x）：adapter.a#V2(int, PlaybackSpeedChangeSource)
+            hookSpeedSource(mod, cl);
+
             // 3) 播放 / 暂停状态（供「暂停时恢复原本透明度」使用）
             hookPlayPause(mod, cl);
 
+            // 4) 直播播放器：只 GONE 卡片挡不住声音，这里直接从播放器层拦
+            hookLive(mod, cl);
+
             sInit = true;
-            sStatus = "ok maxRes=" + sMaxRes + " pauseHook=" + sPauseHook;
+            sStatus = "ok maxRes=" + sMaxRes + " pauseHook=" + sPauseHook
+                    + " live=" + sLiveHook + " src=" + sSourceHook;
         } catch (Throwable t) {
             sStatus = "FAILED: " + t;
             throw t;
@@ -192,6 +220,181 @@ final class PlayerTweaks {
     /** 兼容旧调用点：面板打开时暂停一次。 */
     static boolean pauseCurrent() {
         return pauseAll() > 0;
+    }
+
+    /* ---------------- 直播播放器：真正停止播放 ---------------- */
+    /*
+     * 直播卡片是 AnnieX/Lynx 渲染的，模块只把卡片视图设为 INVISIBLE/GONE
+     * **不会**触发它内部播放器的生命周期 —— 实测画面没了但声音还在。
+     * 直播走的是字节的直播播放器（livesdk TTLivePlayer → videoarch
+     * liveplayer2.VeLivePlayer），与短剧用的 TTVideoEngine 是两套东西，
+     * 所以 pauseAll() 也管不到它。
+     *
+     * 处理方式：在播放器的 play() 入口直接拦截（面板里勾着「直播卡片隐藏」
+     * 时，默认勾选），并把它后续的 setMute 一律改成 true 作双保险；
+     * 已经起来的实例由 pauseLivePlayers() 兜底暂停。
+     * 关闭该槽位的隐藏后完全不干预，直播按宿主原样播放。
+     */
+
+    /** 见过的直播播放器实例（弱引用，值无意义）。 */
+    private static final java.util.WeakHashMap<Object, Boolean> LIVE_PLAYERS =
+            new java.util.WeakHashMap<>();
+    private static volatile String sLiveHook = "-";
+    private static volatile long sLastLiveLogAt;
+    private static volatile int sLiveBlockedCount;
+
+    /** 直播屏蔽开关（与「组件显隐 → 直播卡片」共用同一个配置）。 */
+    private static boolean liveBlocked() {
+        Context c = UiController.appCtx();
+        return c == null || Config.overlayHide(c, "live");
+    }
+
+    private static void hookLive(XposedModule mod, ClassLoader cl) {
+        sLiveHook = "p2:" + hookLivePlayer(mod, cl,
+                "com.ss.videoarch.liveplayer2.VeLivePlayer")
+                + ",p1:" + hookLivePlayer(mod, cl,
+                "com.ss.videoarch.liveplayer.VeLivePlayer")
+                + ",mute:" + hookLiveMute(mod, cl,
+                "com.bytedance.android.livesdk.player.TTLivePlayer")
+                + "/" + hookLiveMute(mod, cl,
+                "com.bytedance.android.livesdk.player.TTLivePlayer2");
+    }
+
+    /**
+     * Hook 一个直播播放器实现类：play() 拦截 + setMute 强制静音 + 记录实例。
+     *
+     * @return ok / no-play / skip（类不存在或该版本改了方法名）
+     */
+    private static String hookLivePlayer(XposedModule mod, ClassLoader cl, String cn) {
+        try {
+            Class<?> cls = Class.forName(cn, false, cl);
+            Method play = cls.getMethod("play");
+            if (play.getParameterCount() != 0) {
+                return "odd-play";
+            }
+            mod.hook(play)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object self = chain.getThisObject();
+                        rememberLive(self);
+                        if (!liveBlocked()) {
+                            return chain.proceed();
+                        }
+                        muteLive(self);
+                        logLiveBlocked(cn);
+                        return null;   // 不进入宿主播放逻辑
+                    });
+            // 宿主自己调 setMute(false) 解除静音时也要拦住
+            try {
+                Method mute = cls.getMethod("setMute", boolean.class);
+                mod.hook(mute)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            rememberLive(chain.getThisObject());
+                            if (liveBlocked()) {
+                                return chain.proceed(new Object[]{Boolean.TRUE});
+                            }
+                            return chain.proceed();
+                        });
+            } catch (Throwable ignored) {
+            }
+            // 记录实例：play 被拦时也要能对它下手（未来若出现自动起播通路）
+            for (String n : new String[]{"pause", "stop"}) {
+                try {
+                    Method m = cls.getMethod(n);
+                    mod.hook(m)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                rememberLive(chain.getThisObject());
+                                return chain.proceed();
+                            });
+                } catch (Throwable ignored) {
+                }
+            }
+            return "ok";
+        } catch (Throwable t) {
+            return "skip";
+        }
+    }
+
+    /** livesdk 包装层：屏蔽时把 setMute 一律改成 true（覆盖系统播放器降级通路）。 */
+    private static String hookLiveMute(XposedModule mod, ClassLoader cl, String cn) {
+        try {
+            Class<?> cls = Class.forName(cn, false, cl);
+            Method mute = cls.getMethod("setMute", boolean.class);
+            mod.hook(mute)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        rememberLive(chain.getThisObject());
+                        if (liveBlocked()) {
+                            return chain.proceed(new Object[]{Boolean.TRUE});
+                        }
+                        return chain.proceed();
+                    });
+            return "ok";
+        } catch (Throwable t) {
+            return "skip";
+        }
+    }
+
+    private static void rememberLive(Object o) {
+        if (o == null) {
+            return;
+        }
+        synchronized (LIVE_PLAYERS) {
+            LIVE_PLAYERS.put(o, Boolean.TRUE);
+        }
+    }
+
+    /** 对指定实例反射调用 setMute(true)（失败静默：老版本可能没有该方法）。 */
+    private static void muteLive(Object player) {
+        if (player == null) {
+            return;
+        }
+        try {
+            player.getClass().getMethod("setMute", boolean.class)
+                    .invoke(player, Boolean.TRUE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void logLiveBlocked(String cn) {
+        sLiveBlockedCount++;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastLiveLogAt < 5000L) {
+            return;
+        }
+        sLastLiveLogAt = now;
+        UiController.logFile("live: play blocked " + cn + " n=" + sLiveBlockedCount);
+    }
+
+    /**
+     * 暂停并静音所有见过的直播播放器实例。
+     * 供「卡片刚被隐藏」时兜底（万一有实例在 play 拦截生效前已经起播）。
+     *
+     * @return 成功处理的实例数
+     */
+    static int pauseLivePlayers() {
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        synchronized (LIVE_PLAYERS) {
+            list.addAll(LIVE_PLAYERS.keySet());
+        }
+        int n = 0;
+        for (Object p : list) {
+            if (p == null) {
+                continue;
+            }
+            try {
+                p.getClass().getMethod("setMute", boolean.class).invoke(p, Boolean.TRUE);
+            } catch (Throwable ignored) {
+            }
+            try {
+                p.getClass().getMethod("pause").invoke(p);
+                n++;
+            } catch (Throwable ignored) {
+            }
+        }
+        return n;
     }
 
     private static void hookPlayPause(XposedModule mod, ClassLoader cl) {
@@ -362,6 +565,138 @@ final class PlayerTweaks {
     }
 
     /**
+     * 7.4.x 的倍速来源钩子。
+     *
+     * <p>新版宿主把「倍速为什么变了」显式建模成枚举
+     * {@code PlaybackSpeedChangeSource}（LONG_PRESS / LONG_PRESS_RELEASE /
+     * HORIZONTAL_DRAG / SPEED_LOCK / PLAYER_RESTORE …），并统一在
+     * {@code com.dragon.read.component.shortvideo.impl.v2.view.adapter.a#V2(int, 来源)}
+     * 落盘：长按控制器 {@code rb5.l}（旧版 e55/l）的按下 / 松手 / 横滑
+     * 全部经它写进播放器（{@code E3().f202480f.setPlaySpeed(int)}）。
+     *
+     * <p>因此这里**只记录来源**、不改写数值：改写放在
+     * {@code PlaybackParams.setSpeed} 那一层做。这么做是为了不污染宿主自己的
+     * 状态 —— V2 里会把速度存进 {@code this.S} / {@code f202500s} 并回写偏好，
+     * 若在 V2 改值，宿主会以为用户选的就是长按倍速，松手回落基准也跟着错。
+     *
+     * <p>钩子装不上时（未来版本改名/重构）自动退回栈帧判据，见
+     * {@link #isTemporarySpeed()}。
+     */
+    private static void hookSpeedSource(XposedModule mod, ClassLoader cl) {
+        try {
+            Class<?> src = Class.forName(
+                    "com.dragon.read.component.shortvideo.api.controller.PlaybackSpeedChangeSource",
+                    false, cl);
+            Object lp = enumField(src, "LONG_PRESS");
+            if (lp == null) {
+                return;
+            }
+            sSrcLongPress = lp;
+
+            StringBuilder ok = new StringBuilder();
+            // a) 适配器落盘入口 a#V2(int, 来源)
+            try {
+                Class<?> adapter = Class.forName(
+                        "com.dragon.read.component.shortvideo.impl.v2.view.adapter.a", false, cl);
+                Method target = null;
+                for (Method m : adapter.getDeclaredMethods()) {
+                    Class<?>[] ps = m.getParameterTypes();
+                    if (ps.length != 2 || ps[0] != int.class || ps[1] != src) {
+                        continue;
+                    }
+                    if ("V2".equals(m.getName())) {
+                        target = m;
+                        break;
+                    }
+                    if (target == null) {
+                        target = m;
+                    }
+                }
+                if (target != null) {
+                    target.setAccessible(true);
+                    mod.hook(target)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                markSource(chain.getArg(1));
+                                return chain.proceed();
+                            });
+                    ok.append(target.getName());
+                }
+            } catch (Throwable ignored) {
+            }
+            // b) 适配器对外入口 d#a(float, z,z,z,z, 来源)：长按控制器 rb5.l 直接调它，
+            //    比 a#V2 更靠上游；两个都挂，任一失效还有另一个。
+            try {
+                Class<?> wrap = Class.forName(
+                        "com.dragon.read.component.shortvideo.impl.v2.view.adapter.d", false, cl);
+                for (Method m : wrap.getDeclaredMethods()) {
+                    Class<?>[] ps = m.getParameterTypes();
+                    if (ps.length != 6 || ps[ps.length - 1] != src) {
+                        continue;
+                    }
+                    m.setAccessible(true);
+                    mod.hook(m)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                markSource(chain.getArg(5));
+                                return chain.proceed();
+                            });
+                    ok.append(ok.length() == 0 ? "" : "+").append("d.a");
+                    break;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            if (ok.length() == 0) {
+                return;
+            }
+            sSourceHook = true;
+            UiController.logFile("player: 倍速来源钩子 " + ok + "(int,"
+                    + src.getSimpleName() + ")");
+        } catch (Throwable t) {
+            sSourceHook = false;
+            UiController.logFile("player: 倍速来源钩子不可用 " + t);
+        }
+    }
+
+    /** 记录「本次倍速变更来自长按还是别处」。只看来源，不改数值。 */
+    private static void markSource(Object source) {
+        boolean press = (source == sSrcLongPress);
+        if (press) {
+            sPressAt = android.os.SystemClock.uptimeMillis();
+        }
+        sPressActive = press;
+    }
+
+    private static Object enumField(Class<?> en, String name) {
+        try {
+            Field f = en.getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 长按提速中的写入（来源已由 {@link #hookSpeedSource} 判定）。
+     *
+     * <p>宿主这条通路写的是它自己硬编码的峰值，这里统一换成用户配置的
+     * 「默认长按倍速」。值已经等于目标值时直接放行，避免无谓改写。
+     */
+    private static Object onSourcePress(XposedInterface.Chain chain, float orig, boolean customOn)
+            throws Throwable {
+        sPressAt = android.os.SystemClock.uptimeMillis();
+        float boost = pressValue();
+        if (Math.abs(orig - boost) <= 0.001f) {
+            logSpeedPassthrough(orig);
+            return chain.proceed();
+        }
+        UiController.logFile("player: press speed " + orig + " -> " + boost + " (来源:长按)");
+        return chain.proceed(new Object[]{boost});
+    }
+
+    /**
      * 判断本次 {@code setSpeed} 是否来自「长按边缘临时倍速」通路。
      *
      * <p>为什么必须看调用栈：宿主长按目标值恒为 2.0f（e55/l.smali 里的
@@ -506,12 +841,12 @@ final class PlayerTweaks {
 
     private static float speedValue() {
         Context c = UiController.appCtx();
-        return (c == null ? 20 : Config.speedCustom(c)) / 10f;
+        return (c == null ? 200 : Config.speedCustom(c)) / 100f;
     }
 
     private static float pressValue() {
         Context c = UiController.appCtx();
-        return (c == null ? 20 : Config.pressSpeedCustom(c)) / 10f;
+        return (c == null ? 200 : Config.pressSpeedCustom(c)) / 100f;
     }
 
     /** 读引擎 Resolution 的静态常量（不一定是 public，用 declared + accessible）。 */

@@ -9,6 +9,7 @@ import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.PopupWindow;
+import android.widget.Toast;
 
 import java.lang.reflect.Executable;
 import java.lang.reflect.Method;
@@ -61,6 +62,11 @@ public class RGModule extends XposedModule {
             // 改版 com.phoenix.read → r65.o0；Play 版同结构类 → o15.o0
             "r65.o0",
             "o15.o0",
+            // 7.4.7.32：r65.o0 那一族整体换前缀，改名 g77.o0$a；
+            // 另外短剧 v2 适配器流（ed5.p0）与手势层分发器（rb5.h）都会收到双击
+            "g77.o0$a",
+            "ed5.p0",
+            "rb5.h",
     };
 
     private ClassLoader appLoader;
@@ -145,6 +151,14 @@ public class RGModule extends XposedModule {
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "hookPlayerTweaks failed", t);
         }
+        // v3.60：灰度强制功能下线（入口与后台 hook 一并移除）。
+        // v3.62：Gray* 五个类（约 1500 行，零外部引用）已整体删除，需要时查 git 历史。
+        try {
+            LandingTab.hook(this, appLoader);
+            log(Log.INFO, TAG, "hooked landing tab");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "hookLandingTab failed", t);
+        }
         try {
             NoUpdate.hook(this, appLoader);
             log(Log.INFO, TAG, "hooked no-update");
@@ -162,6 +176,12 @@ public class RGModule extends XposedModule {
             log(Log.INFO, TAG, "hooked view-attach");
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "hookViewAttach failed", t);
+        }
+        try {
+            hookViewVisibility();
+            log(Log.INFO, TAG, "hooked view-visibility");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "hookViewVisibility failed", t);
         }
         try {
             hookAppContext(appLoader);
@@ -257,6 +277,36 @@ public class RGModule extends XposedModule {
                 });
     }
 
+    /**
+     * 「已有视图变成可见」—— 轮询架构唯一收不到、又必须知道的事件。
+     *
+     * <p>切集时宿主复用同一批预加载实例，只把可见性改回 VISIBLE，没有任何新视图挂载。
+     * 收不到这个事件，模块就只能「压暗生效期间每轮全量重扫」来兜，代价是稳态
+     * 每分钟 50~89 次全树扫描（实测 2,283 节点/秒）。补上之后稳态扫描降到接近 0，
+     * 而切集依然是下一个消息轮次内就正确。
+     *
+     * <p>回调体必须极轻：这是全进程每个 {@code setVisibility} 都会走的点，
+     * 里面只做两次 volatile 读 + 一次自增（见 UiController.onViewVisibilityChanged）。
+     */
+    private void hookViewVisibility() throws Throwable {
+        Method m = View.class.getDeclaredMethod("setVisibility", int.class);
+        m.setAccessible(true);
+        hook(m)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object r = chain.proceed();     // 先让宿主完成可见性变更
+                    try {
+                        Object arg = chain.getArg(0);
+                        if (arg instanceof Integer) {
+                            UiController.onViewVisibilityChanged(
+                                    (View) chain.getThisObject(), (Integer) arg);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return r;
+                });
+    }
+
     /* ------------------------------------------------------------------ */
     /* Activity 生命周期：拿 Context、挂手势、应用界面设置                    */
     /* ------------------------------------------------------------------ */
@@ -276,7 +326,14 @@ public class RGModule extends XposedModule {
                     }
                     Object r = chain.proceed();
                     try {
-                        UiController.onActivityCreated((Activity) chain.getThisObject());
+                        if (isHostPkg(act.getPackageName()) && isLiveActivity(act)) {
+                            blockLive(act);
+                            return r;   // 直播页不做任何界面应用，直接退出
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        UiController.onActivityCreated(act);
                     } catch (Throwable ignored) {
                     }
                     return r;
@@ -286,8 +343,16 @@ public class RGModule extends XposedModule {
         hook(onResume).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object r = chain.proceed();
+                    Activity act = (Activity) chain.getThisObject();
                     try {
-                        UiController.onActivityResumed((Activity) chain.getThisObject());
+                        if (isHostPkg(act.getPackageName()) && isLiveActivity(act)) {
+                            blockLive(act);
+                            return r;   // 兜底：onCreate 没拦住时，onResume 再退一次
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        UiController.onActivityResumed(act);
                     } catch (Throwable ignored) {
                     }
                     return r;
@@ -299,6 +364,9 @@ public class RGModule extends XposedModule {
                     Object self = chain.getThisObject();
                     if (self instanceof Activity) {
                         MotionEvent ev = (MotionEvent) chain.getArg(0);
+                        if (UiController.isSynthCancel()) {
+                            return chain.proceed();   // 模块自己补发的取消事件，不再回灌手势
+                        }
                         try {
                             if (UiController.onTouch((Activity) self, ev)) {
                                 return Boolean.TRUE;
@@ -325,6 +393,51 @@ public class RGModule extends XposedModule {
                     return r;
                 });
         log(Log.INFO, TAG, "hooked Activity lifecycle");
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 直播：抖音直播卡片 / 直播间                                          */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * 是否直播页。只认长类名里的稳定片段：
+     *   com.dragon.read.plugin.live.XsLivePlayerActivity（红果 7.3.9.32 实测）
+     *   com.dragon.read.component.biz.impl.live.ui.LiveLiteActivity（7.4 实测的直播间）
+     * 以及其它渠道/版本的同类命名。不要按「包含 live」宽匹配 ——
+     * 宿主里有大量 LiveData / LiveEvent 之类与直播无关的类。
+     */
+    private static boolean isLiveActivity(Activity a) {
+        if (a == null) {
+            return false;
+        }
+        String cn = a.getClass().getName();
+        return cn.contains(".plugin.live.")
+                || cn.endsWith("XsLivePlayerActivity")
+                || cn.endsWith("LivePlayerActivity")
+                || cn.endsWith("LiveLiteActivity")
+                || cn.endsWith("LiveRoomActivity");
+    }
+
+    /** 直接把直播页 finish 掉，并给用户一次明确反馈。 */
+    private static void blockLive(Activity a) {
+        if (a == null || a.isFinishing()) {
+            return;
+        }
+        UiController.logFile("live: blocked " + a.getClass().getName());
+        try {
+            // 页面退出前先把直播播放器停掉：只 finish Activity 不一定能立刻
+            // 释放播放器，声音可能还会拖一两秒（用户反馈「界面关了还有声」）。
+            PlayerTweaks.pauseLivePlayers();
+        } catch (Throwable ignored) {
+        }
+        try {
+            Toast.makeText(a, "\u5df2\u62e6\u622a\u76f4\u64ad", Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) {
+        }
+        try {
+            a.finish();
+        } catch (Throwable ignored) {
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -415,6 +528,9 @@ public class RGModule extends XposedModule {
                 "ah2.s$d", "ch2.d$c$a", "ch2.q$b", "pc2.h$b", "pc2.j", "pc2.o$c",
                 "dw2.g", "dw2.o$c", "nn2.o", "es4.a", "e55.h", "kx4.m", "wp4.e",
                 "r65.o0", "kc6.s", "bt6.y",
+                // 7.4.7.32 候选
+                "g77.o0$a", "ed5.p0", "rb5.h", "n35.m", "eh7.a0", "ng7.p2$b",
+                "qf7.x3", "x47.y", "sy2.o$c",
         };
         int n = 0;
         for (String cn : candidates) {
@@ -462,6 +578,7 @@ public class RGModule extends XposedModule {
                     try {
                         Object self = chain.getThisObject();
                         if (self instanceof Dialog) {
+                            SheetEntry.noteWindow(self);
                             android.view.Window w = ((Dialog) self).getWindow();
                             View decor = w != null ? w.getDecorView() : null;
                             if (decor != null) {
@@ -486,6 +603,7 @@ public class RGModule extends XposedModule {
                             try {
                                 Object self = chain.getThisObject();
                                 if (self instanceof PopupWindow) {
+                                    SheetEntry.noteWindow(self);
                                     View cv = ((PopupWindow) self).getContentView();
                                     View root = cv != null ? cv.getRootView() : null;
                                     if (root != null) {

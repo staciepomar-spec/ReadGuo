@@ -34,8 +34,8 @@ JAVA = os.path.join(JAVA_HOME, "bin", "java.exe")
 
 MIN_SDK = "29"
 TARGET_SDK = "35"
-VERSION_CODE = "116"
-VERSION_NAME = "3.25"
+VERSION_CODE = "154"
+VERSION_NAME = "3.63"
 
 
 def run(cmd, cwd=None, check=True):

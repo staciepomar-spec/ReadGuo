@@ -24,6 +24,9 @@ final class Names {
             {"titlebar", "🔝", "顶部信息栏"},
             // 右侧互动栏里的单个按钮是混淆短类名，靠末 3 段包名区分
             // （displayClass 已把标签补成 rightview.b / like.ui.b 这种形式）
+            {"id:hlg", "📋", "右侧互动栏"},
+            {"id:j4t", "🔝", "播放页顶部信息栏"},
+            {"id:i97", "🎚", "底部进度条"},
             {"rightview.b", "🗨", "评论按钮"},
             {"rightview.c", "↗️", "分享按钮"},
             {"pugcsubscribe", "➕", "关注按钮"},

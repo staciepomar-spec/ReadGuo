@@ -7,6 +7,7 @@ import android.os.SystemClock;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -69,7 +70,14 @@ final class SleepTimer {
             // Play 版 com.phoenix.read.oversea.gp（同版本，混淆短名不同；
             // 其控制器为 vm4.i，tag 同为 ScheduledStopPlayController）
             "vm4.l",
+            // 红果 7.4.7.32：控制器改成 ix4.i（tag 仍是 ScheduledStopPlayController），
+            // 归零那一刻 new 一个 ix4.l 并 onNext 出去。
+            // 放最后是因为混淆短名会跨版本复用，旧版命中优先。
+            "ix4.l",
     };
+
+    /** 定时关闭控制器（只用于诊断，不挂载）：7.4.7.32 是 ix4.i，旧版是 yr4.i / vm4.i。 */
+    private static final String[] CTRL_CLASSES = {"ix4.i", "yr4.i", "vm4.i"};
 
     /**
      * 触发目录（宿主私有目录下的子目录）。红果写、ReadGuo 的 root 守护读。
@@ -120,36 +128,222 @@ final class SleepTimer {
         if (sInit) {
             return;
         }
-        Class<?> evt = null;
+        // 混淆短名会跨版本复用：7.4.7.32 里 vm4.l 仍存在，但已经不是「归零标记」，
+        // 它的构造器带参数。所以不能「类能加载就算命中」，要挑出真正有无参构造的那个。
         String used = null;
+        int n = 0;
         for (String cn : EVENT_CLASSES) {
-            evt = RGModule.tryLoad(cl, cn);
-            if (evt != null) {
+            Class<?> c = RGModule.tryLoad(cl, cn);
+            if (c == null) {
+                continue;
+            }
+            int hooked = 0;
+            for (Constructor<?> ctor : c.getDeclaredConstructors()) {
+                if (ctor.getParameterCount() != 0) {
+                    continue;
+                }
+                ctor.setAccessible(true);
+                mod.hook(ctor)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();   // 构造函数照常执行
+                            // 诊断：标记类被构造 = 定时关闭到点。这行出现过却仍不熄屏，
+                            // 问题就在熄屏那一步（root 守护 / 电源键注入），不在钩子。
+                            UiController.logFile("sleep-timer: marker hit");
+                            onFired();
+                            return r;
+                        });
+                hooked++;
+            }
+            if (hooked > 0) {
                 used = cn;
+                n = hooked;
                 break;
             }
         }
-        if (evt == null) {
-            sStatus = "FAILED: " + EVENT_CLASSES[0] + " not found";
-            throw new ClassNotFoundException(EVENT_CLASSES[0]);
+        sInit = n > 0;
+        sStatus = n > 0
+                ? ("ok " + used)
+                : ("FAILED: no <init> in " + String.join(",", EVENT_CLASSES));
+        if (n > 0) {
+            // 诊断：标记类命中了什么、控制器类长什么样。
+            // 用户反馈「定时关闭不熄屏」时，先看这两行就能判断是
+            // ①标记类根本没被调用（选错锚点）还是 ②调用了但熄屏那步失败。
+            UiController.logFile("sleep-timer: marker=" + used + " ctors=" + n + probe(cl));
         }
-        int n = 0;
-        for (Constructor<?> c : evt.getDeclaredConstructors()) {
-            if (c.getParameterCount() != 0) {
+        // 诊断：把控制器 ix4.i 的全部方法打一遍。标记类没被调用时，
+        // 靠这条看「设置定时 → 每秒倒计时 → 归零」到底落在哪个方法上。
+        spyController(mod, cl);
+    }
+
+    private static void spyController(XposedModule mod, ClassLoader cl) {
+        Class<?> c = RGModule.tryLoad(cl, "ix4.i");
+        if (c == null) {
+            return;
+        }
+        // 控制器字段：a=int(状态) · d=long(剩余) · e=ScheduledStopPlayOptionType
+        java.lang.reflect.Field fState = null;
+        java.lang.reflect.Field fLeft = null;
+        try {
+            fState = c.getDeclaredField("a");
+            fState.setAccessible(true);
+            fLeft = c.getDeclaredField("d");
+            fLeft.setAccessible(true);
+        } catch (Throwable ignored) {
+        }
+        final java.lang.reflect.Field state = fState;
+        final java.lang.reflect.Field left = fLeft;
+        final Class<?> cc = c;
+        for (final Method m : cc.getDeclaredMethods()) {
+            try {
+                m.setAccessible(true);
+                mod.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();
+                            try {
+                                Object self = chain.getThisObject();
+                                int st = state == null ? -1 : state.getInt(self);
+                                long lf = left == null ? -1 : left.getLong(self);
+                                UiController.logFile("sleep-timer: ctrl " + m.getName()
+                                        + "/" + m.getParameterCount()
+                                        + " a=" + st + " d=" + lf);
+                                /*
+                                 * 归零判据：之前见过剩余 > 0（确实设过定时），
+                                 * 现在剩余 <= 0 且状态非 0 —— 就是到点那一刻。
+                                 * 标记类 ix4.l 在本版宿主上根本不会被构造（实测），
+                                 * 所以只能从这里判定。
+                                 */
+                                if (lf > 0) {
+                                    sSeenCountdown = true;
+                                } else if (lf <= 0 && st != 0 && sSeenCountdown) {
+                                    sSeenCountdown = false;
+                                    onFired();
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            return r;
+                        });
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 是否见过「剩余 > 0」：用来避免定时从未设置时把初始值误判成到点。 */
+    private static volatile boolean sSeenCountdown;
+
+    /* ------------------------------------------------------------------ */
+    /* 模块自建定时器（不依赖宿主的定时关闭）                                  */
+    /* ------------------------------------------------------------------ */
+
+    private static final android.os.Handler TIMER = new android.os.Handler(
+            android.os.Looper.getMainLooper());
+    private static volatile long sTimerEndAt;
+
+    private static final Runnable TIMER_FIRE = new Runnable() {
+        @Override
+        public void run() {
+            sArmed = false;
+            UiController.logFile("sleep-timer: 自建定时到点 -> 停播");
+            try {
+                PlayerTweaks.pauseAll();
+            } catch (Throwable ignored) {
+            }
+            onFired();      // 复用熄屏逻辑（含「到点熄屏」开关判断）
+        }
+    };
+
+    /** 设/取消模块自建定时。minutes <= 0 表示取消。 */
+    static void startModuleTimer(Context c, int minutes) {
+        TIMER.removeCallbacks(TIMER_FIRE);
+        if (c != null) {
+            Config.setSleepTimerMin(c, Math.max(0, minutes));
+        }
+        if (minutes <= 0) {
+            sTimerEndAt = 0L;
+            sArmed = false;
+            UiController.logFile("sleep-timer: 自建定时已取消");
+            return;
+        }
+        sTimerEndAt = SystemClock.uptimeMillis() + minutes * 60000L;
+        sArmed = true;
+        TIMER.postDelayed(TIMER_FIRE, minutes * 60000L);
+        UiController.logFile("sleep-timer: 自建定时已设 " + minutes + " 分钟");
+    }
+
+    /** 本进程内是否真的有定时在跑（进程重启后定时就没了，不能只看配置值）。 */
+    private static volatile boolean sArmed;
+
+    static boolean armed() {
+        return sArmed;
+    }
+
+    /** 剩余毫秒；未启动或已到点返回 0。供胶囊显示倒计时用。 */
+    static long remainingMs() {
+        if (!sArmed || sTimerEndAt <= 0L) {
+            return 0L;
+        }
+        long left = sTimerEndAt - SystemClock.uptimeMillis();
+        return left > 0L ? left : 0L;
+    }
+
+    /** 面板上显示的剩余值。 */
+    static String timerLabel(Context c) {
+        int m = Config.sleepTimerMin(c);
+        if (m <= 0) {
+            return "关";
+        }
+        if (sTimerEndAt <= 0L) {
+            return m + " 分钟（未启动）";
+        }
+        long left = sTimerEndAt - SystemClock.uptimeMillis();
+        if (left <= 0L) {
+            return "已到点";
+        }
+        return (left / 60000L + 1) + " 分钟";
+    }
+
+    /** 枚举控制器类的构造器/方法名，用于判断归零到底走哪个入口。 */
+    private static String probe(ClassLoader cl) {
+        StringBuilder sb = new StringBuilder();
+        for (String cn : CTRL_CLASSES) {
+            Class<?> c = RGModule.tryLoad(cl, cn);
+            if (c == null) {
+                sb.append(" | ").append(cn).append("=absent");
                 continue;
             }
-            c.setAccessible(true);
-            mod.hook(c)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object r = chain.proceed();   // 构造函数照常执行
-                        onFired();
-                        return r;
-                    });
-            n++;
+            sb.append(" | ").append(cn).append(":");
+            try {
+                Constructor<?>[] ctors = c.getDeclaredConstructors();
+                sb.append("ctor(");
+                for (int i = 0; i < Math.min(ctors.length, 4); i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(ctors[i].getParameterCount());
+                }
+                sb.append(") m(");
+                Method[] ms = c.getDeclaredMethods();
+                for (int i = 0; i < Math.min(ms.length, 8); i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(ms[i].getName()).append('/').append(ms[i].getParameterCount());
+                }
+                sb.append(") f(");
+                java.lang.reflect.Field[] fs = c.getDeclaredFields();
+                for (int i = 0; i < Math.min(fs.length, 10); i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(fs[i].getName()).append(':')
+                            .append(fs[i].getType().getSimpleName());
+                }
+                sb.append(')');
+            } catch (Throwable ignored) {
+            }
         }
-        sInit = n > 0;
-        sStatus = n > 0 ? ("ok " + used) : ("FAILED: no <init> in " + used);
+        return sb.toString();
     }
 
     /* ------------------------------------------------------------------ */
@@ -161,6 +355,13 @@ final class SleepTimer {
             return;   // 同一次归零只处理一遍
         }
         sLastFireAt = now;
+        // v3.62：给「到点熄屏」补了模块开关（面板「播放控制」里可关）。
+        // 之前这条是无条件生效的 —— 面板里既没有入口、也没法关，属于「做不到的承诺」。
+        Context cfg = UiController.appCtx();
+        if (cfg != null && !Config.sleepScreenOff(cfg)) {
+            UiController.logFile("sleep-timer: 到点，但「熄屏」开关已关，仅停播");
+            return;
+        }
         UiController.logFile("sleep-timer: 到点 -> 熄灭屏幕");
         if (!isScreenOn()) {
             UiController.logFile("sleep-timer: 屏幕已熄灭，跳过（电源键是切换键）");

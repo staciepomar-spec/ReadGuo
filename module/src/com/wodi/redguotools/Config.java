@@ -27,7 +27,7 @@ public final class Config {
     public static final String[] SLOT_KEYS = {
             "top", "right", "bottom",
             "plbar", "pldanmaku", "plheader", "plhot", "plbottom", "plprogress",
-            "feedfull", "feedrec", "feedtag", "luckybag", "seedentry",
+            "feedfull", "feedrec", "feedtag", "luckybag", "seedentry", "live",
     };
 
     public static final String[] SLOT_NAMES = {
@@ -45,6 +45,7 @@ public final class Config {
             "类型标签（剧名下方）",
             "右侧「领取」挂件（福袋）",
             "同款商品入口（卡片）",
+            "直播卡片（抖音直播）",
     };
 
     /**
@@ -62,12 +63,30 @@ public final class Config {
     public static final String[][] SLOT_RULES = {
             // 首页顶部导航栏 = SlidingTabLayout 的父级（同时含 ☰ 与搜索）
             {"pcls:SlidingTabLayout"},
-            // 右侧互动栏（关注/收藏/评论/点赞/分享），首页与播放页共用同一个类
-            {"cls:com.dragon.read.component.shortvideo.impl.rightview.ShortSeriesRightView"},
+            // 右侧互动栏（关注/收藏/评论/点赞/分享），首页与播放页共用同一个类。
+            // 7.4.7.32：播放页换成了自绘结构，类名规则落空 —— 实测树
+            //   播放页：FrameLayout(id=hlg, 175x1011 @x=1025) > z > ConstraintLayout
+            //           > LimitHeightByChildrenConstraintLayout(id=g8h) > 四格按钮
+            //   首页  ：没有 hlg 那层，右栏直接是 LimitHeightByChildrenConstraintLayout(id=g8h)
+            // 故补 id:hlg 与 id:g8h（旧版类名规则保留，各版本各自命中）。
+            {"cls:com.dragon.read.component.shortvideo.impl.rightview.ShortSeriesRightView",
+             "id:hlg",
+             "id:g8h",
+             // 结构兜底：g8h 的真实类名没有混淆，且两版都在包里。
+             // 它落在 hlg 内部，所以现在不会改变任何表现；哪天 hlg/g8h 被换掉，
+             // 这条还能把右侧互动栏接住（实测 7.3.9.32 / 7.4.7.32 都存在）。
+             "cls:com.dragon.read.component.shortvideo.impl.rightview.LimitHeightByChildrenConstraintLayout"},
             // 首页底部「观看完整漫剧 · 全N集」条
             {"bar:观看完整|观看全集|立即观看"},
             // 播放页顶部信息栏：← 第N集 / 1.0x / ⋮
-            {"cls:com.dragon.read.component.seriessdk.ui.titlebar.CommonTitleBar"},
+            // 7.4.7.32：外层改成 FrameLayout(id=j4t, 1200x143 @y=140)
+            //   > b > ConstraintLayout > 返回箭头 + 标题 + VideoSpeedLayout + ⋮
+            {"cls:com.dragon.read.component.seriessdk.ui.titlebar.CommonTitleBar",
+             "id:j4t",
+             // 结构兜底：倍速控件 VideoSpeedLayout 的类名没混淆，且两版都在包里；
+             // 取它的父级 = 顶栏那一行（← 第N集 / 倍速 / ⋮）。落在 j4t 内部，
+             // 现在不影响表现，j4t 失效时至少还能把这一行接住。
+             "pcls:VideoSpeedLayout"},
             // 播放页「弹」弹幕输入入口
             {"cls:com.dragon.read.component.shortvideo.danmaku.PublishDanmakuEntranceView"},
             // 播放页标题行（剧名 + 标签行）：header 是占位行，真正显示的是同级的 g41；
@@ -84,18 +103,28 @@ public final class Config {
              "cls:com.dragon.read.component.shortvideo.impl.bottombar.view.BottomRelateSeriesView",
              "id:hh"},
             // 播放页屏幕最下方那条细进度条（含拖动圆点）：
-            // 外层 op4.h1（id=i47，1280x65）> FrameLayout(hw9) > SeriesProhibitVerticalScrollSeekBar。
+            // 7.3.9.32：外层 op4.h1（id=i47，1280x65）> FrameLayout(hw9) > SeriesProhibitVerticalScrollSeekBar。
+            // 7.4.7.32：容器换成 h1（id=i97，1200x65）> FrameLayout > SeriesProhibitVerticalScrollSeekBar。
             // 用容器 id 而不是 SeekBar 类名 —— 圆点(c6)是 SeekBar 的**兄弟节点**，
             // 只改 SeekBar 的话圆点不会跟着变淡，容器才是「整条进度条」。
-            // （清屏空闲收起里也一直在用同一个 id:i47 定位这条进度条。）
-            {"id:i47"},
+            // （清屏空闲收起里也一直在用同一个 id 定位这条进度条。）
+            {"id:i47", "id:i97",
+             // 结构兜底：SeekBar 的类名没混淆，且两版都在包里。
+             // 取它的父级 —— 拖动圆点是 SeekBar 的兄弟节点，父级那层才是「整条进度条」。
+             // 这一层落在 i97 容器内部，所以现在不影响表现；i97 失效时由它接手。
+             "pcls:SeriesProhibitVerticalScrollSeekBar"},
             // 首页卡片上那枚「全屏观看」浮起按钮（图标 + 文字，可点击祖先由 text: 规则回捞）
             {"text:全屏观看"},
-            // 视频画面右上角的「（番茄）网微剧备字（2026）第N号」备案号水印。
+            // 视频画面右上角的「（番茄）微短剧备字（2026）第N号」备案号水印。
             // 它是盖在视频上面的一个 AppCompatTextView（id=i0a），可以单独隐藏/降透明度。
             // 注意：它上面那行「内容纯属虚构 无不良引导」**不属于本模块能控制的范围** ——
             // 整棵视图树里没有对应控件，是画在视频画面上的（片源自带/播放器自绘）。
-            {"text:网微剧备字", "id:i0a"},
+            //
+            // 7.4.7.32 实测：文案从「网微剧备字」改成了「微短剧备字」，旧规则于是全程
+            // MISS（日志 `MISS [slot]feedrec text:网微剧备字|id:i0a`），备案号再也藏不掉。
+            // 两种牌照写法都保留，短剧/网剧两类内容都能命中；`id:i0a` 只作加速提示，
+            // 宿主改版后失效也不影响文案匹配。
+            {"text:微短剧备字|网微剧备字", "id:i0a"},
             // 剧名下方那排类型标签（「异界 玄幻 系统 穿越」这种圆角 chip）。
             // 它是 com.dragon.read.widget.tag.PriorityTagLayout，实测全树只有 1 个实例。
             // 这排标签之前不在任何槽位里，所以全局透明度拉到底它也不动。
@@ -115,10 +144,14 @@ public final class Config {
             // 树里看不到子节点 —— 所以只能隐藏这一层。
             // 末段 p 是混淆短名（每次发版换字母），故用 pkg: 按包名包含匹配。
             {"pkg:sameproduct.aiseed."},
+            // 抖音直播卡片：整张卡片是 RecyclerView 的一个 item，内部没有稳定类名，
+            // 「直播中」「点击进入直播间」是两处稳定文案。liveroot: 会从文案节点
+            // 上溯到「RecyclerView 的直接子节点」把整张卡片 GONE 掉，而不是只藏按钮。
+            {"liveroot:点击进入直播间|直播中"},
     };
 
     public static String resolveHint() {
-        return "规则写法：类名（可只写后半段）/ @文案 / text:文案 / pkg:包名片段 / id:名字，多个用 | 分隔";
+        return "规则写法：类名（可只写后半段）/ @文案 / text:文案 / bar:文案 / liveroot:文案 / pkg:包名片段 / id:名字，多个用 | 分隔";
     }
 
     private static SharedPreferences sp;
@@ -219,22 +252,41 @@ public final class Config {
         return get(c, "dt_comment", true);
     }
 
-    /**
-     * 横屏下是否也启用「三击打开评论区」手势。**默认关闭。**
+    /*
+     * 横屏「三击打开评论区」（旧键 dt_land）在 v3.62 已整体下线，读写入口一并删除。
      *
-     * <p><b>为什么默认关闭：</b>横屏的「三击开评论区」与宿主的「双击暂停」在实现上
-     * 互斥 —— 三击要求把第 1、2 击**吞掉**（不让宿主看到），否则宿主的双击检测
-     * 会吃掉中间态；而双击/单击暂停恰恰要求这些点击**送达宿主**。
-     * 两者无法同时成立，所以只能二选一，默认选「保住原生双击暂停」。
-     *
-     * <p>关闭时（默认）横屏**完全不干预**：不计数、不吞点击、也不屏蔽宿主的
-     * {@code onDoubleTap}，单击/双击暂停与边缘长按倍速全部按宿主原样工作。
-     *
-     * <p>开启后横屏变成「三击」模式：整段连击被吞掉以稳定进评论区，
-     * 代价是横屏双击不再暂停。需要时在面板「手势」卡片里手动打开。
+     * 下线原因：它要求 900ms 内连吞三次点击才能接住第三击，而横屏宿主手势很密
+     * （单击暂停 / 双击 / 横向拖动进度），真机接不上；更糟的是为接第三击必须吞掉
+     * 前两击，会把宿主的单击暂停一起吃掉。留一个「点了没反应、还会抢手势」的开关
+     * 比没有更糟，所以连同配置键一起移除。
+     * 老用户存过的 dt_land 值不再被任何代码读取，不会造成幽灵行为。
      */
-    public static boolean landscapeGesture(Context c) {
-        return get(c, "dt_land", false);
+
+    /**
+     * 红果自带「定时关闭」到点时，是否由本模块直接把屏幕熄灭（默认开）。
+     *
+     * <p>模块不提供计时器 —— 计时与到点停播都由红果自己的定时关闭负责，
+     * 本模块只负责「到点熄屏」这一步（宿主自己只停播、不灭屏）。
+     * v3.62 补了这个开关：此前它是无条件生效的，面板里既没有入口也没法关。
+     */
+    public static boolean sleepScreenOff(Context c) {
+        return get(c, "sleep_off", true);
+    }
+
+    /**
+     * 模块自建定时关闭：多少分钟后停播并熄屏。0 = 关。
+     *
+     * <p><b>为什么不复用红果自己的定时关闭：</b>宿主最低只能设 5 分钟、以 5 分钟递增，
+     * 想验一次要等 5 分钟；更关键的是 7.4.7.32 把归零标记类换掉了（实测归零时
+     * {@code ix4.l} 根本不会被构造），挂在它上面等于永久失效。
+     * 模块自己计时不依赖任何宿主混淆类，跨版本稳定，且能提供 1 分钟这种短档位。
+     */
+    public static int sleepTimerMin(Context c) {
+        return getInt(c, "sleep_min", 0);
+    }
+
+    public static void setSleepTimerMin(Context c, int v) {
+        setInt(c, "sleep_min", v);
     }
 
     /* ---------------- 组件槽位：隐藏 / 透明度 ---------------- */
@@ -243,6 +295,10 @@ public final class Config {
     public static boolean overlayHide(Context c, String k) {
         if ("luckybag".equals(k)) {
             return hideLuckyBag(c);
+        }
+        // 抖音直播卡片默认隐藏：用户要的就是信息流里不出现直播。
+        if ("live".equals(k)) {
+            return get(c, "live_hide", true);
         }
         // 同款商品入口是宿主热更新后新塞进卡片的电商推广位，默认隐藏。
         if ("seedentry".equals(k)) {
@@ -397,7 +453,7 @@ public final class Config {
         set(c, "max_quality", v);
     }
 
-    /** 自定义倍速开关（关 = 跟随宿主设置）。 */
+    /** 常规倍速开关（关 = 跟随宿主；开 = 模块按下方的「默认倍数」覆盖起播速度）。 */
     public static boolean speedCustomOn(Context c) {
         return get(c, "speed_on", false);
     }
@@ -407,40 +463,50 @@ public final class Config {
     }
 
     /**
-     * 常规播放速率值 ×10（10~20 = 1.0~2.0 倍）。
+     * 常规播放速率 ×100（50~300 = 0.5~3.0 倍，0.25 一档）。
      *
-     * <p>本值 v2.30~v2.79 允许到 4.0x，是<b>错的</b>：常规通路与长按通路最终
-     * 都汇到 {@code PlaybackParams.setSpeed} → TTPlayer 的 JNI（v2.79 全链路
-     * 逆向 + 交替截帧差分定案），引擎对速率有2.0x 硬上限，超过一律降档 ——
-     * 官方面板的 3.0x 实测也只有 ≈1.5x。
+     * <p><b>v3.60 实测修正（7.3.9.32 / Xiaomi 15）</b>：旧结论「引擎 2.0x 硬上限」
+     * 已不成立。用播放位置推进量实采（pos/t 比值）：
+     * <ul>
+     *   <li>3.0x → 实测 2.9995x，真实生效；</li>
+     *   <li>3.5x / 4.0x → 实测 1.00x，引擎直接丢弃该速率并回落到 1.0x。</li>
+     * </ul>
+     * 因此上限钳到 3.0x；超过 3.0 会被宿主引擎丢弃，反而比原速更慢。
      *
-     * <p>v2.80 起与长按倍速统一钳到 2.0x；读取侧钳制兼容历史已存的大值。
+     * <p>存储键 v3.61 起改为 {@code speed_x100}（0.25 档需要两位小数），
+     * 读不到时回退旧键 {@code speed_x10}×10。
      */
     public static int speedCustom(Context c) {
-        return Math.max(10, Math.min(20, getInt(c, "speed_x10", 20)));
+        int v = getInt(c, "speed_x100", -1);
+        if (v < 0) {
+            v = getInt(c, "speed_x10", 20) * 10;
+        }
+        return Math.max(50, Math.min(300, v));
     }
 
     public static void setSpeedCustom(Context c, int v) {
-        setInt(c, "speed_x10", Math.max(10, Math.min(20, v)));
+        setInt(c, "speed_x100", Math.max(50, Math.min(300, v)));
     }
 
     /**
-     * 长按边缘临时倍速值 ×10（10~20 = 1.0~2.0 倍），默认 20 = 2.0x
+     * 长按边缘临时倍速 ×100（125~300 = 1.25~3.0 倍），默认 200 = 2.0x
      * （与宿主自身的长按提速峰值一致，即默认不改变宿主行为）。
      *
-     * <p>宿主的长按提速峰值是**硬编码 2.0x**，PlayerTweaks 会把该值改写成这里的配置值。
+     * <p>下限 1.25x：低于常规倍速的长按没有加速意义，不再是可选档位。
      *
-     * <p><b>为什么上限只有 2.0x</b>：宿主播放器（TTVideoEngine）对速率有 2.0x
-     * 的硬上限，改写值超过 2.0 会被引擎直接丢弃（v2.68 实测：2.3/2.6/3.2/4.0
-     * 全部「长按不提速」，2.0 及以下正常）。历史版本曾允许到 4.0x（v2.42~2.68），
-     * 属于 UI 承诺了引擎做不到的范围，读取侧同步钳制以兼容已存的大值（如 40）。
+     * <p>宿主的长按提速峰值是**硬编码 2.0x**，PlayerTweaks 会把该值改写成这里的配置值。
+     * 实测 3.0x 长按生效（2.9995x）；3.5/4.0 被引擎丢弃并回落 1.0x，故上限 3.0x。
      */
     public static int pressSpeedCustom(Context c) {
-        return Math.max(10, Math.min(20, getInt(c, "press_x10", 20)));
+        int v = getInt(c, "press_x100", -1);
+        if (v < 0) {
+            v = getInt(c, "press_x10", 20) * 10;
+        }
+        return Math.max(125, Math.min(300, v));
     }
 
     public static void setPressSpeedCustom(Context c, int v) {
-        setInt(c, "press_x10", Math.max(10, Math.min(20, v)));
+        setInt(c, "press_x100", Math.max(125, Math.min(300, v)));
     }
 
     /** 清屏态下「无操作多少秒」自动收起其余控件（3~60 秒，默认 10）。 */
@@ -462,6 +528,15 @@ public final class Config {
 
     public static void setIdleHideOn(Context c, boolean v) {
         set(c, "idle_hide_on", v);
+    }
+
+    /** 播放页双指放大清屏 / 缩小恢复。默认开启。 */
+    public static boolean pinchClear(Context c) {
+        return get(c, "pinch_clear", true);
+    }
+
+    public static void setPinchClear(Context c, boolean v) {
+        set(c, "pinch_clear", v);
     }
 
     /** 屏蔽「发现新版本」升级弹窗。默认开启（用户明确提出要屏蔽）。 */
@@ -797,6 +872,18 @@ public final class Config {
             return sp(c).getInt(key, def);
         } catch (Throwable t) {
             return def;
+        }
+    }
+
+    /** 冷启动默认落到哪个 tab；-1 表示跟随宿主。取值见 {@link LandingTab}。 */
+    public static int landingTab(Context c) {
+        return getInt(c, "landing_tab", -1);
+    }
+
+    public static void setLandingTab(Context c, int v) {
+        try {
+            sp(c).edit().putInt("landing_tab", v).apply();
+        } catch (Throwable ignored) {
         }
     }
 
