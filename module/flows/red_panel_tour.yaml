@@ -1,0 +1,28 @@
+# 面板二级页巡检（只读、不改配置）：组件显隐页的操作行 → 广告拦截页开关 → 返回并关闭。
+appId: com.phoenix.read
+name: red_panel_tour
+---
+- assertVisible: "宿主精简 · 模糊块 · 多平台适配"
+- tapOn:
+    text: "mist.row.slots"
+    waitToSettleTimeoutMs: 500
+- assertVisible: "mist.btn.pick"
+- assertVisible: "mist.btn.scan"
+- assertVisible: "mist.btn.add"
+- tapOn:
+    text: "mist.back"
+    waitToSettleTimeoutMs: 500
+- tapOn:
+    text: "mist.row.ads"
+    waitToSettleTimeoutMs: 500
+- assertVisible: "mist.sw.拦截全部广告位"
+- assertVisible: "mist.sw.拦截开屏广告"
+- assertVisible: "mist.sw.隐藏信息流广告"
+- tapOn:
+    text: "mist.back"
+    waitToSettleTimeoutMs: 500
+- assertVisible: "mist.row.display"
+- tapOn:
+    text: "mist.close"
+    waitToSettleTimeoutMs: 500
+- assertNotVisible: "宿主精简 · 模糊块 · 多平台适配"

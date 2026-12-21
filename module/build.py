@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""免 Gradle 构建红果工具箱 LSPosed 模块 APK。
+"""免 Gradle 构建 隐雾 Mist LSPosed 模块 APK。
 
 依赖：JDK(含 keytool) + Android build-tools + platform android.jar，
 以及 libxposed api 102 的 classes.jar。所有路径走 ASCII 临时目录以避开
 aapt2 对非 ASCII 路径的限制。
 """
+import datetime
 import os
 import shutil
 import subprocess
@@ -34,8 +35,9 @@ JAVA = os.path.join(JAVA_HOME, "bin", "java.exe")
 
 MIN_SDK = "29"
 TARGET_SDK = "35"
-VERSION_CODE = "154"
-VERSION_NAME = "3.63"
+# versionCode 按构建当天日期生成（YYYYMMDD），每次构建自动更新
+VERSION_CODE = datetime.date.today().strftime("%Y%m%d")
+VERSION_NAME = "3.96"
 
 
 def run(cmd, cwd=None, check=True):
@@ -169,9 +171,9 @@ def main():
         run([KEYTOOL, "-genkeypair", "-keystore", KS, "-alias", KS_ALIAS,
              "-storepass", KS_PASS, "-keypass", KS_PASS,
              "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
-             "-dname", "CN=RGTools, OU=dev, O=wodi, L=CN"])
+             "-dname", "CN=Mist, OU=dev, O=aloi, L=CN"])
 
-    out_apk = os.path.join(OUT_DIR, "RGTools-%s.apk" % VERSION_NAME)
+    out_apk = os.path.join(OUT_DIR, "Mist-%s.apk" % VERSION_NAME)
     run([tool("apksigner"), "sign",
          "--ks", KS, "--ks-pass", "pass:" + KS_PASS,
          "--ks-key-alias", KS_ALIAS, "--key-pass", "pass:" + KS_PASS,

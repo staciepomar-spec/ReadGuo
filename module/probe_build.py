@@ -125,7 +125,7 @@ def write_manifest(path):
             '    package="com.wodi.probe">\n'
             '  <application android:label="Probe"\n'
             '      android:theme="@android:style/Theme.Material.Light.NoActionBar">\n'
-            '    <activity android:name="com.wodi.redguotools.MainActivity" android:exported="true">\n'
+            '    <activity android:name="com.aloi.mist.MainActivity" android:exported="true">\n'
             '      <intent-filter>\n'
             '        <action android:name="android.intent.action.MAIN" />\n'
             '        <category android:name="android.intent.category.LAUNCHER" />\n'

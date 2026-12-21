@@ -1,0 +1,18 @@
+{
+  "_comment": "每个 flow 的日志断言：require/forbid 为正则（对本次运行期间宿主新增的 rgtools_log.txt 匹配）；crash=true 时崩溃文件有新增即失败。",
+  "red_panel_smoke": {
+    "require": ["alpha audit: .*bad=0"],
+    "forbid": ["panel: switch '.*' failed", "panel: action '.*' failed", "reset failed"],
+    "crash": true
+  },
+  "red_panel_tour": {
+    "require": ["alpha audit: .*bad=0"],
+    "forbid": ["panel: switch '.*' failed", "panel: action '.*' failed", "reset failed"],
+    "crash": true
+  },
+  "mist_app_smoke": {
+    "require": [],
+    "forbid": [],
+    "crash": false
+  }
+}

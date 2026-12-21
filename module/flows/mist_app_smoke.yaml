@@ -1,0 +1,12 @@
+# 模块 App 冒烟：主页加载出 6 个宿主卡片与「已适配」状态。
+appId: com.aloi.mist
+name: mist_app_smoke
+---
+- assertVisible: "Mist · 街面隐去，内容留下"
+- assertVisible: "适配应用"
+- assertVisible: "红果免费短剧"
+- assertVisible: "红果短剧（Play 版）"
+- assertVisible: "番茄免费小说"
+- assertVisible: "番茄畅听"
+- assertVisible: "网易云游戏"
+- assertVisible: "设备与版本"
